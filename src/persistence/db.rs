@@ -24,7 +24,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 /// there are moments in the flow, where the user should send "complex" messages, but these
 /// "complex" messages are outside the FSM created by the `callback_handler`
 /// (FSM created naturally because all the callbacks invokes the same method).
-const SCHEMA: &str = "BEGIN;
+pub const SCHEMA: &str = "BEGIN;
 CREATE TABLE IF NOT EXISTS users (
    id   INTEGER PRIMARY KEY NOT NULL,
    first_name TEXT NOT NULL,
@@ -89,8 +89,17 @@ COMMIT;";
 /// Panics if the connection with the db fails.
 #[must_use]
 pub fn connection() -> r2d2::Pool<SqliteConnectionManager> {
-    let manager = SqliteConnectionManager::file("raf.db")
-        .with_init(|c| c.execute_batch("PRAGMA foreign_keys=1;"));
+    pool(SqliteConnectionManager::file("raf.db"))
+}
+
+/// Creates a connection pool using the `manager` and creates the schema,
+/// if needed.
+///
+/// # Panics
+/// Panics if the connection with the db fails.
+#[must_use]
+pub fn pool(manager: SqliteConnectionManager) -> r2d2::Pool<SqliteConnectionManager> {
+    let manager = manager.with_init(|c| c.execute_batch("PRAGMA foreign_keys=1;"));
     let pool = r2d2::Pool::builder().max_size(15).build(manager).unwrap();
     {
         let conn = pool.get().unwrap();

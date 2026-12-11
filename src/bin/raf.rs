@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::hash_map::RandomState;
 use std::env;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::{atomic::AtomicBool, Arc};
 use telexide_fork::{api::types::*, prelude::*};
 
-use log::{error, LevelFilter};
+use log::{error, info, LevelFilter};
 use simple_logger::SimpleLogger;
 
 use tokio::time::{sleep, Duration};
@@ -65,6 +68,21 @@ async fn main() {
         let mut data = client.data.write();
         data.insert::<DBKey>(pool);
         data.insert::<NameKey>(bot_name);
+        if broadcast {
+            // Random secret: only who reads the logs can use the /broadcast command
+            let code = format!("{:016x}", RandomState::new().build_hasher().finish());
+            info!(
+                "Broadcast mode. Send to the bot:\n\
+                /broadcast {code}            -> preview (to you only) + recipients count\n\
+                /broadcast {code} owners     -> users that registered a channel/group\n\
+                /broadcast {code} creators   -> users that created at least a contest\n\
+                /broadcast {code} all        -> every user and channel"
+            );
+            data.insert::<BroadcastKey>(Arc::new(BroadcastConfig {
+                code,
+                sent: AtomicBool::new(false),
+            }));
+        }
     }
 
     if broadcast {
