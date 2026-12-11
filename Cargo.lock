@@ -908,15 +908,14 @@ checksum = "42f5e15c9953c5e4ccceeb2e7382a716482c34515315f7b03532b8b4e8393d2d"
 
 [[package]]
 name = "openssl"
-version = "0.10.75"
+version = "0.10.82"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08838db121398ad17ab8531ce9de97b244589089e290a384c900cb9ff7434328"
+checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
 dependencies = [
  "bitflags 2.10.0",
  "cfg-if",
  "foreign-types",
  "libc",
- "once_cell",
  "openssl-macros",
  "openssl-sys",
 ]
@@ -940,9 +939,9 @@ checksum = "d05e27ee213611ffe7d6348b942e8f942b37114c00cc03cec254295a4a17852e"
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.111"
+version = "0.9.118"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82cab2d520aa75e3c58898289429321eb788c3106963d0dc886ec7a5f4adc321"
+checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
 dependencies = [
  "cc",
  "libc",
@@ -1511,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "telegram-raf"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "data-encoding",
@@ -1523,6 +1522,7 @@ dependencies = [
  "r2d2_sqlite",
  "regex",
  "rusqlite",
+ "serde_json",
  "simple_logger",
  "tabular",
  "telexide-fork",
@@ -1533,9 +1533,9 @@ dependencies = [
 
 [[package]]
 name = "telexide-fork"
-version = "0.2.5"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ba5080c7b152c18ac6c95a2216d32adf7d70bb69abb23f2223072990c222b14"
+checksum = "d694a7fc919c92342967034142649aa8eb02a51d60a6e10d339d40ab90d2f695"
 dependencies = [
  "async-trait",
  "chrono",

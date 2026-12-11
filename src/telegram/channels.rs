@@ -13,45 +13,58 @@
 // limitations under the License.
 
 use log::{error, info};
-use rusqlite::params;
 use telexide_fork::{
-    api::types::{CreateChatInviteLink, GetChat, GetChatAdministrators, SendMessage},
+    api::types::{CreateChatInviteLink, GetChat, GetChatAdministrators, GetChatMember},
     model::{AdministratorMemberStatus, Chat, ChatMember},
     prelude::*,
 };
 
-use crate::persistence::types::{Channel, DBKey};
+use crate::persistence::{store, types::Channel};
+use crate::telegram::{db, messages::send_text};
 
 /// Returns all the channels owned by `user_id`.
 ///
 /// # Arguments:
 /// * `ctx` - Telexide `Context`
 /// * `user_id` - The user ID
-///
-/// # Panics
-/// Panics if the connection to the DB fails, or if the returned data is corrupt.
 #[must_use]
 pub fn get_all(ctx: &Context, user_id: i64) -> Vec<Channel> {
-    let guard = ctx.data.read();
-    let map = guard.get::<DBKey>().expect("db");
-    let conn = map.get().unwrap();
-    let mut stmt = conn
-        .prepare("SELECT id, link, name FROM channels WHERE registered_by = ? ORDER BY id ASC")
-        .unwrap();
+    store::channels_of(&db(ctx), user_id).unwrap_or_else(|err| {
+        error!("[channels::get_all] {err}");
+        vec![]
+    })
+}
 
-    let channels = stmt
-        .query_map(params![user_id], |row| {
-            Ok(Channel {
-                id: row.get(0)?,
-                registered_by: user_id,
-                link: row.get(1)?,
-                name: row.get(2)?,
-            })
-        })
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    channels
+/// Returns the channel with the specified `id`, if registered.
+///
+/// # Arguments:
+/// * `ctx` - Telexide `Context`
+/// * `id` - The channel ID
+#[must_use]
+pub fn get(ctx: &Context, id: i64) -> Option<Channel> {
+    store::channel(&db(ctx), id).unwrap_or_else(|err| {
+        error!("[channels::get] {err}");
+        None
+    })
+}
+
+/// Returns true if the `member` is (still) inside the chat.
+#[must_use]
+pub fn is_member(member: &ChatMember) -> bool {
+    match member {
+        ChatMember::Administrator(_) | ChatMember::Creator(_) | ChatMember::Member(_) => true,
+        ChatMember::Restricted(r) => r.is_member,
+        ChatMember::Kicked(_) | ChatMember::Left(_) => false,
+    }
+}
+
+/// Returns true if the `member` is an administrator (or the creator) of the chat.
+#[must_use]
+pub fn is_admin(member: &ChatMember) -> bool {
+    matches!(
+        member,
+        ChatMember::Administrator(_) | ChatMember::Creator(_)
+    )
 }
 
 /// Returns all the admins of the `chat_id`. In case of errors sends a message to the `user_id`
@@ -61,74 +74,76 @@ pub fn get_all(ctx: &Context, user_id: i64) -> Vec<Channel> {
 /// * `ctx` - Telexide context
 /// * `chat_id` - The unique id of the group/chan under examination
 /// * `user_id` - The user that requested this admin list.
-///
-/// # Panics
-/// Panics if the Telegram server returns error.
 pub async fn admins(ctx: &Context, chat_id: i64, user_id: i64) -> Vec<AdministratorMemberStatus> {
     let admins = ctx
         .api
         .get_chat_administrators(GetChatAdministrators { chat_id })
         .await;
-    if admins.is_err() {
-        let res = ctx
-            .api
-            .send_message(SendMessage::new(
+    match admins {
+        Err(err) => {
+            error!("[admins] get_chat_administrators of {chat_id}: {err}");
+            send_text(
+                ctx,
                 user_id,
                 "Error! You must add this bot as admin of the group/channel.",
-            ))
+                "admins",
+            )
             .await;
-        if res.is_err() {
-            let err = res.err().unwrap();
-            error!("[register] send message {}", err);
+            vec![]
         }
-        return vec![];
+        Ok(admins) => admins
+            .into_iter()
+            .filter_map(|u| {
+                if let ChatMember::Administrator(admin) = u {
+                    Some(admin)
+                } else {
+                    None
+                }
+            })
+            .collect(),
     }
-    let admins = admins.unwrap();
-
-    admins
-        .iter()
-        .filter_map(|u| {
-            if let ChatMember::Administrator(admin) = u {
-                Some(admin.clone())
-            } else {
-                None
-            }
-        })
-        .collect()
 }
 
-/// Tries to register a chat identified by its `chat_id`. The chat can be
-/// - a channel
-/// - a group
-/// - a supergroup
-///
-/// Returns true in case of registration success.
-///
-/// # Arguments
-/// * `ctx` - Telexide context
-/// * `chat_id` - Unique identifier of the chat
-/// * `registered_by` - Unique identifier of the `User` (`user.id`) that wants to register the
-/// chat.
-///
-/// # Panics
-///
-/// Panics if the commincation with telegram fails, or if the database is failing.
-pub async fn try_register(ctx: &Context, chat_id: i64, registered_by: i64) -> bool {
-    // NOTE: we need this get_chat call because chat.invite_link is returned only by
-    // calling GetChat: https://core.telegram.org/bots/api#chat
-    info!("try_register begin");
-    let (mut invite_link, username, title, is_channel) = {
-        match ctx.api.get_chat(GetChat { chat_id }).await.unwrap() {
-            Chat::Channel(c) => (c.invite_link, c.username, Some(c.title), true),
-            Chat::Group(c) => (c.invite_link, c.username, Some(c.title), false),
-            Chat::SuperGroup(c) => (c.invite_link, c.username, Some(c.title), false),
-            Chat::Private(_) => (None, None, None, false),
+/// Returns true if the `admin` is the bot (`bot_id`), with the permissions required by `RaF`.
+fn bot_has_permissions(admin: &AdministratorMemberStatus, bot_id: i64, is_channel: bool) -> bool {
+    // permissions in channel and groups are a bit different
+    admin.user.is_bot
+        && admin.user.id == bot_id
+        && admin.can_manage_chat
+        && if is_channel {
+            admin.can_post_messages.unwrap_or(false)
+        } else {
+            admin.can_pin_messages.unwrap_or(false)
+        }
+}
+
+/// Returns true if the bot is an admin of the chat, with the permissions required by `RaF`.
+async fn bot_can_manage(ctx: &Context, chat_id: i64, registered_by: i64, is_channel: bool) -> bool {
+    let me = match ctx.api.get_me().await {
+        Ok(me) => me,
+        Err(err) => {
+            error!("[register] get_me {err}");
+            return false;
         }
     };
+    admins(ctx, chat_id, registered_by)
+        .await
+        .iter()
+        .any(|admin| bot_has_permissions(admin, me.id, is_channel))
+}
 
-    if invite_link.is_none() && username.is_none() {
-        // Try to generate, it might happen (?) anyway is safe hence who cares
-        if let Ok(invite) = ctx
+/// Returns the link to the chat: the invite link if present, the public link
+/// (`username`) otherwise. If none of them is present, tries to create an invite link.
+async fn chat_link(
+    ctx: &Context,
+    chat_id: i64,
+    invite_link: Option<String>,
+    username: Option<String>,
+) -> Option<String> {
+    match (invite_link, username) {
+        (Some(invite_link), _) => Some(invite_link),
+        (None, Some(username)) => Some(format!("https://t.me/{username}")),
+        (None, None) => ctx
             .api
             .create_chat_invite_link(CreateChatInviteLink {
                 chat_id,
@@ -136,109 +151,161 @@ pub async fn try_register(ctx: &Context, chat_id: i64, registered_by: i64) -> bo
                 member_limit: None,
             })
             .await
-        {
-            invite_link = Some(invite.invite_link);
-        }
+            .map(|invite| invite.invite_link)
+            .map_err(|err| error!("[register] create_chat_invite_link {chat_id}: {err}"))
+            .ok(),
     }
+}
 
-    let link: String = {
-        if let Some(invite_link) = invite_link {
-            invite_link.to_string()
-        } else if let Some(username) = username {
-            format!("https://t.me/{username}")
-        } else {
-            String::new()
+/// Tries to register a chat identified by its `chat_id`. The chat can be
+/// - a channel
+/// - a group
+/// - a supergroup
+///
+/// The user that's registering the chat must be an admin (or the creator) of the chat.
+///
+/// Returns true in case of registration success.
+///
+/// # Arguments
+/// * `ctx` - Telexide context
+/// * `chat_id` - Unique identifier of the chat
+/// * `registered_by` - Unique identifier of the `User` (`user.id`) that wants to register the
+///   chat.
+pub async fn try_register(ctx: &Context, chat_id: i64, registered_by: i64) -> bool {
+    // NOTE: we need this get_chat call because chat.invite_link is returned only by
+    // calling GetChat: https://core.telegram.org/bots/api#chat
+    info!("try_register begin");
+    let chat = match ctx.api.get_chat(GetChat { chat_id }).await {
+        Ok(chat) => chat,
+        Err(err) => {
+            error!("[register] get_chat {chat_id}: {err}");
+            send_text(
+                ctx,
+                registered_by,
+                "Unable to get the group/channel info: the bot must be admin of the channel/group.",
+                "register",
+            )
+            .await;
+            return false;
+        }
+    };
+    let (invite_link, username, title, is_channel) = match chat {
+        Chat::Channel(c) => (c.invite_link, c.username, c.title, true),
+        Chat::Group(c) => (c.invite_link, c.username, c.title, false),
+        Chat::SuperGroup(c) => (c.invite_link, c.username, c.title, false),
+        Chat::Private(_) => {
+            // INFO: there's no need to send anything back to the user: this is not a
+            // chan/group/supergroup
+            info!("[register] {chat_id} is a private chat");
+            return false;
         }
     };
 
-    if link.is_empty() {
-        // INFO: info is correct since if we are not able to extract these information
-        // perhaps the received message is not from a chan/group/supergroup and
-        // there's no need to send anything back to the user
-        info!(
-            "[register] Unable to extract invite link / username for {}",
-            chat_id
-        );
+    let Some(link) = chat_link(ctx, chat_id, invite_link, username).await else {
+        info!("[register] Unable to extract invite link / username for {chat_id}");
+        send_text(
+            ctx,
+            registered_by,
+            "Unable to get (or create) an invite link for the group/channel.",
+            "register",
+        )
+        .await;
+        return false;
+    };
+
+    // Only the admins of the chat can register it
+    let user_is_admin = matches!(
+        ctx.api
+            .get_chat_member(GetChatMember {
+                chat_id,
+                user_id: registered_by,
+            })
+            .await,
+        Ok(ref member) if is_admin(member)
+    );
+    if !user_is_admin {
+        info!("[register] user {registered_by} is not an admin of {chat_id}");
+        send_text(
+            ctx,
+            registered_by,
+            "Only the admins of the channel/group can register it.",
+            "register",
+        )
+        .await;
         return false;
     }
 
-    let admins = admins(ctx, chat_id, registered_by).await;
-    let mut found = false;
-    let me = ctx.api.get_me().await.unwrap(); // the bot!
-    for admin in admins {
-        // permissions in channel and groups are a bit different
-        if admin.user.is_bot
-            && admin.user.id == me.id
-            && admin.can_manage_chat
-            && ((is_channel
-                && admin.can_post_messages.is_some()
-                && admin.can_post_messages.unwrap())
-                || (!is_channel
-                    && admin.can_pin_messages.is_some()
-                    && admin.can_pin_messages.unwrap()))
-        {
-            found = true;
-            break;
-        }
-    }
+    let found = bot_can_manage(ctx, chat_id, registered_by, is_channel).await;
 
     if !found {
-        let res = ctx
-            .api
-            .send_message(SendMessage::new(
-                registered_by,
-                "The bot must be admin of the channel/group, and shall be able to:\n\n\
-                1. manage the chat.\n2. post messages\n3. pin messages",
-            ))
-            .await;
-        if res.is_err() {
-            let err = res.err().unwrap();
-            error!("[register] send message {}", err);
-        }
-        return false;
-    }
-
-    let title = title.unwrap();
-    let res = {
-        let guard = ctx.data.read();
-        let map = guard.get::<DBKey>().expect("db");
-        let conn = map.get().unwrap();
-
-        conn.execute(
-            "INSERT OR IGNORE INTO channels(id, registered_by, link, name) VALUES(?, ?, ?, ?)",
-            params![chat_id, registered_by, link, title],
-        )
-    };
-
-    if res.is_err() {
-        let err = res.err().unwrap();
-        error!("[register] {}", err);
-
-        let res = ctx
-            .api
-            .send_message(SendMessage::new(registered_by, &err.to_string()))
-            .await;
-        if res.is_err() {
-            let err = res.err().unwrap();
-            error!("[register] send message {}", err);
-        }
-        return false;
-    }
-
-    // from here below, the registration is succeded, hence if we fail in deliver a
-    // message we dont' return false, because in the DB is all OK
-    let res = ctx
-        .api
-        .send_message(SendMessage::new(
+        send_text(
+            ctx,
             registered_by,
-            &format!("Channel/Group {title} registered succesfully!"),
-        ))
+            "The bot must be admin of the channel/group, and shall be able to:\n\n\
+            1. manage the chat.\n2. post messages\n3. pin messages",
+            "register",
+        )
         .await;
-
-    if res.is_err() {
-        let err = res.err().unwrap();
-        error!("[final register] {}", err);
+        return false;
     }
+
+    let res = store::register_channel(
+        &db(ctx),
+        &Channel {
+            id: chat_id,
+            registered_by,
+            link,
+            name: title.clone(),
+        },
+    );
+
+    let (registered, text) = match res {
+        Err(err) => {
+            error!("[register] {err}");
+            (false, format!("Error while registering {title}: {err}"))
+        }
+        Ok(false) => (
+            false,
+            format!("Channel/Group {title} is already registered by another user."),
+        ),
+        Ok(true) => (
+            true,
+            format!("Channel/Group {title} registered succesfully!"),
+        ),
+    };
+    send_text(ctx, registered_by, &text, "final register").await;
     info!("try_register end");
-    true
+    registered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(json: &str) -> ChatMember {
+        serde_json::from_str(json).unwrap()
+    }
+
+    const USER: &str = r#"{"id": 1, "is_bot": false, "first_name": "a"}"#;
+
+    #[test]
+    fn membership() {
+        let m = member(&format!(r#"{{"status": "member", "user": {USER}}}"#));
+        assert!(is_member(&m));
+        assert!(!is_admin(&m));
+
+        let m = member(&format!(r#"{{"status": "left", "user": {USER}}}"#));
+        assert!(!is_member(&m));
+
+        let m = member(&format!(
+            r#"{{"status": "kicked", "user": {USER}, "until_date": 0}}"#
+        ));
+        assert!(!is_member(&m));
+
+        let m = member(&format!(
+            r#"{{"status": "creator", "user": {USER}, "is_anonymous": false}}"#
+        ));
+        assert!(is_member(&m));
+        assert!(is_admin(&m));
+    }
 }

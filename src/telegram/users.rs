@@ -12,77 +12,46 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use rusqlite::params;
+use log::error;
 use telexide_fork::prelude::*;
 
-use crate::persistence::types::{DBKey, User};
+use crate::persistence::{store, types::User};
+use crate::telegram::db;
 
 /// Returns the `User` with the specified `id`, if any.
 ///
 /// # Arguments
 /// * `ctx` - Telexide context
 /// * `id` - The user ud
-///
-/// # Panics
-/// Panics if the connection to the db fails.
 #[must_use]
 pub fn get(ctx: &Context, id: i64) -> Option<User> {
-    let guard = ctx.data.read();
-    let map = guard.get::<DBKey>().expect("db");
-    let conn = map.get().unwrap();
-    let mut stmt = conn
-        .prepare("SELECT first_name, last_name, username FROM users WHERE id = ?")
-        .unwrap();
-    let mut iter = stmt
-        .query_map(params![id], |row| {
-            Ok(User {
-                id,
-                first_name: row.get(0)?,
-                last_name: row.get(1)?,
-                username: row.get(2)?,
-            })
-        })
-        .unwrap();
-    if let Some(user) = iter.next() {
-        return match user {
-            Ok(user) => Some(user),
-            Err(_) => None,
-        };
-    }
-    None
+    store::user(&db(ctx), id).unwrap_or_else(|err| {
+        error!("[users::get] {err}");
+        None
+    })
 }
 
 /// Returns the complete list of owners. Owners are the users who registered a channel/group.
 ///
 /// # Arguments
 /// * `ctx` - Telexide context
-///
-/// # Panics
-/// Panics if the connection to the db fails.
 #[must_use]
 pub fn owners(ctx: &Context) -> Vec<User> {
-    let guard = ctx.data.read();
-    let map = guard.get::<DBKey>().expect("db");
-    let conn = map.get().unwrap();
-    let mut stmt = conn
-        .prepare(
-            "SELECT DISTINCT users.id, users.first_name, users.last_name, users.username \
-        FROM users INNER JOIN channels ON users.id = channels.registered_by \
-        ORDER BY users.id",
-        )
-        .unwrap();
+    store::owners(&db(ctx)).unwrap_or_else(|err| {
+        error!("[users::owners] {err}");
+        vec![]
+    })
+}
 
-    let users = stmt
-        .query_map(params![], |row| {
-            Ok(User {
-                id: row.get(0)?,
-                first_name: row.get(1)?,
-                last_name: row.get(2)?,
-                username: row.get(3)?,
-            })
-        })
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    users
+/// Returns true if the user registered at least a channel/group.
+///
+/// # Arguments
+/// * `ctx` - Telexide context
+/// * `id` - The user id
+#[must_use]
+pub fn is_owner(ctx: &Context, id: i64) -> bool {
+    store::is_owner(&db(ctx), id).unwrap_or_else(|err| {
+        error!("[users::is_owner] {err}");
+        false
+    })
 }

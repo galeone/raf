@@ -13,986 +13,811 @@
 // limitations under the License.
 
 use chrono::{DateTime, Utc};
-use data_encoding::BASE64URL;
 use log::{error, info};
-use rusqlite::params;
+use std::fmt::Write;
 use tabular::{Row, Table};
-use telexide_fork::model::{
-    Chat, ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode, ReplyMarkup,
-    UpdateContent,
-};
+use telexide_fork::model::{Chat, ReplyMarkup, UpdateContent};
 use telexide_fork::{
-    api::types::{AnswerCallbackQuery, GetChatMember, PinChatMessage, SendMessage},
+    api::types::{GetChatMember, PinChatMessage, SendMessage},
     prelude::*,
 };
 use tokio::time::{sleep, Duration};
 
-use crate::persistence::types::{Channel, Contest, DBKey, NameKey, User};
-use crate::telegram::channels;
-use crate::telegram::commands::start;
-use crate::telegram::contests;
-use crate::telegram::messages::{
-    delete_message, display_main_commands, display_manage_menu, escape_markdown,
-    remove_loading_icon,
+use crate::persistence::{
+    store,
+    types::{Channel, Contest},
 };
-use crate::telegram::users;
+use crate::telegram::{
+    bot_name, channels,
+    commands::{display_name, rank_label, start},
+    contests, db,
+    links::{bot_link, join_param},
+    messages::{
+        button, delete_message, display_main_commands, display_manage_menu, escape_markdown,
+        keyboard, markdown_link, remove_loading_icon, send_markdown, send_text,
+    },
+    users,
+};
+
+/// The actions that can be triggered by the buttons sent by `RaF`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackAction {
+    /// Invitation accepted (from `source`, to join `chan` for the `contest`)
+    Accept {
+        source: i64,
+        chan: i64,
+        contest: i64,
+    },
+    /// Invitation refused
+    Refuse,
+    /// Show the manage menu of the channel
+    Manage(i64),
+    /// Back to the main menu
+    Main(i64),
+    /// Create a new contest for the channel
+    Create(i64),
+    /// Show the contests that can be deleted
+    Delete(i64),
+    /// Show the contests that can be started
+    Start(i64),
+    /// Show the contests that can be stopped
+    Stop(i64),
+    /// List the contests of the channel
+    List(i64),
+    /// Delete the contest
+    DeleteContest { chan: i64, contest: i64 },
+    /// Start the contest
+    StartContest { chan: i64, contest: i64 },
+    /// Stop the contest
+    StopContest { chan: i64, contest: i64 },
+}
+
+impl CallbackAction {
+    /// Parses the callback data. Returns `None` if the data is not valid.
+    #[must_use]
+    pub fn parse(data: &str) -> Option<Self> {
+        let mut iter = data.split_ascii_whitespace();
+        let command = iter.next()?;
+        let mut numbers = Vec::new();
+        for token in iter {
+            numbers.push(token.parse::<i64>().ok()?);
+        }
+        Some(match (command, numbers.as_slice()) {
+            // NOTE: the dest user is ignored, the user is always who pressed the button
+            ("\u{2705}", &[source, _dest, chan, contest]) => Self::Accept {
+                source,
+                chan,
+                contest,
+            },
+            ("\u{274c}", &[]) => Self::Refuse,
+            ("manage", &[chan]) => Self::Manage(chan),
+            ("main", &[chan]) => Self::Main(chan),
+            ("create", &[chan]) => Self::Create(chan),
+            ("delete", &[chan]) => Self::Delete(chan),
+            ("start", &[chan]) => Self::Start(chan),
+            ("stop", &[chan]) => Self::Stop(chan),
+            ("list", &[chan]) => Self::List(chan),
+            ("delete_contest", &[chan, contest]) => Self::DeleteContest { chan, contest },
+            ("start_contest", &[chan, contest]) => Self::StartContest { chan, contest },
+            ("stop_contest", &[chan, contest]) => Self::StopContest { chan, contest },
+            _ => return None,
+        })
+    }
+
+    /// Returns the channel the action refers to, if any.
+    #[must_use]
+    pub fn chan(&self) -> Option<i64> {
+        match *self {
+            Self::Refuse => None,
+            Self::Accept { chan, .. }
+            | Self::Manage(chan)
+            | Self::Main(chan)
+            | Self::Create(chan)
+            | Self::Delete(chan)
+            | Self::Start(chan)
+            | Self::Stop(chan)
+            | Self::List(chan)
+            | Self::DeleteContest { chan, .. }
+            | Self::StartContest { chan, .. }
+            | Self::StopContest { chan, .. } => Some(chan),
+        }
+    }
+
+    /// Returns true if the action can be executed only by the owner of the channel.
+    #[must_use]
+    pub fn requires_ownership(&self) -> bool {
+        !matches!(self, Self::Accept { .. } | Self::Refuse | Self::Main(_))
+    }
+}
+
+/// Information about the callback being handled.
+struct Callback<'a> {
+    ctx: &'a Context,
+    /// The callback query ID
+    id: String,
+    /// The chat that contains the message with the pressed button
+    chat_id: i64,
+    /// The message with the pressed button
+    parent_message: i64,
+    /// The user that pressed the button
+    sender_id: i64,
+}
+
+impl Callback<'_> {
+    /// Removes the loading icon, showing the `text` in an alert (if any).
+    async fn answer(&self, text: Option<&str>) {
+        remove_loading_icon(self.ctx, &self.id, text).await;
+    }
+
+    /// Deletes the message containing the pressed button.
+    async fn delete_parent(&self) {
+        delete_message(self.ctx, self.chat_id, self.parent_message).await;
+    }
+
+    /// Shows the manage menu and removes the message containing the pressed button.
+    async fn back_to_manage_menu(&self, chan: &Channel) {
+        display_manage_menu(self.ctx, self.chat_id, chan).await;
+        self.delete_parent().await;
+    }
+
+    /// Sends a message with the `text` and a button for each contest.
+    /// Every button sends `<action> <chan id> <contest id>`.
+    async fn select_contest(&self, text: &str, action: &str, chan: &Channel, contests: &[Contest]) {
+        let mut reply = SendMessage::new(self.sender_id, text);
+        let buttons: Vec<_> = contests
+            .iter()
+            .map(|c| button(&c.name, &format!("{action} {} {}", chan.id, c.id)))
+            .collect();
+        reply.set_reply_markup(&ReplyMarkup::InlineKeyboardMarkup(keyboard(&buttons)));
+        if let Err(err) = self.ctx.api.send_message(reply).await {
+            error!("[{action} send] {err}");
+        }
+        self.answer(None).await;
+        self.delete_parent().await;
+    }
+}
 
 /// Callback function invoked every time Telegram sends a callback message.
 /// It implements the FSM for the contests management. It alwasy refers to a chan.
-/// In fact, the variable `chan_id` in the code is always defined.
 ///
 /// # Arguments
 /// * `ctx` - Telexide context
 /// * `update` - The update message received
-///
-/// # Panics
-/// Panics if the connection to the DB fails or if telegram returns an error.
 #[prepare_listener]
 pub async fn callback(ctx: Context, update: Update) {
-    let callback = match update.content {
-        UpdateContent::CallbackQuery(ref q) => q,
-        _ => return,
-    };
-    let parent_message = callback.message.clone().unwrap().message_id;
-    let chat_id = callback.message.clone().unwrap().chat.get_id();
-    let sender_id = callback.from.id;
-
-    let data = callback.data.clone().unwrap_or_else(String::new);
-    let mut source: i64 = 0;
-    let mut dest: i64 = 0;
-    let chan_id: i64;
-    // Accepted invitation
-    let mut accepted = false;
-    let mut manage = false;
-    // Manage commands
-    let (mut create, mut delete, mut stop, mut start, mut list) =
-        (false, false, false, false, false);
-    // Back to main menu
-    let mut main = false;
-    // Start/Stop/Delete Contest commands
-    let (mut start_contest, mut delete_contest, mut stop_contest) = (false, false, false);
-    let mut contest_id = 0;
-    if data.contains('✅') {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // tick
-        source = iter.next().unwrap().parse().unwrap(); // source user
-        dest = iter.next().unwrap().parse().unwrap(); // dest user
-        chan_id = iter.next().unwrap().parse().unwrap(); // channel id
-        contest_id = iter.next().unwrap().parse().unwrap(); // contest id
-        accepted = true;
-    } else if data.contains('❌') {
-        // Rejected invitation
-        let text = Some("Ok, doing nothing.".to_string());
-        let res = ctx
-            .api
-            .answer_callback_query(AnswerCallbackQuery {
-                callback_query_id: callback.id.clone(),
-                cache_time: None,
-                show_alert: false,
-                text,
-                url: None,
-            })
-            .await;
-        if res.is_err() {
-            error!("[callback handler] {}", res.err().unwrap());
-        }
+    let UpdateContent::CallbackQuery(ref callback) = update.content else {
         return;
-    } else if data.starts_with("manage") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // manage
-        chan_id = iter.next().unwrap().parse().unwrap();
-        manage = true;
-    } else if data.starts_with("main") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // main
-        chan_id = iter.next().unwrap().parse().unwrap();
-        main = true;
-    } else if data.starts_with("create") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // delete
-        chan_id = iter.next().unwrap().parse().unwrap();
-        create = true;
-    } else if data.starts_with("delete_contest") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // delete
-        chan_id = iter.next().unwrap().parse().unwrap();
-        contest_id = iter.next().unwrap().parse().unwrap();
-        delete_contest = true;
-    } else if data.starts_with("start_contest") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // start
-        chan_id = iter.next().unwrap().parse().unwrap();
-        contest_id = iter.next().unwrap().parse().unwrap();
-        start_contest = true;
-    } else if data.starts_with("stop_contest") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // start
-        chan_id = iter.next().unwrap().parse().unwrap();
-        contest_id = iter.next().unwrap().parse().unwrap();
-        stop_contest = true;
-    } else if data.starts_with("delete") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // delete
-        chan_id = iter.next().unwrap().parse().unwrap();
-        delete = true;
-    } else if data.starts_with("stop") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // stop
-        chan_id = iter.next().unwrap().parse().unwrap();
-        stop = true;
-    } else if data.starts_with("start") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // start
-        chan_id = iter.next().unwrap().parse().unwrap();
-        start = true;
-    } else if data.starts_with("list") {
-        let mut iter = data.split_ascii_whitespace();
-        iter.next(); // start
-        chan_id = iter.next().unwrap().parse().unwrap();
-        list = true;
-    } else {
+    };
+    let Some(message) = callback.message.as_ref() else {
+        remove_loading_icon(&ctx, &callback.id, None).await;
+        return;
+    };
+    let cb = Callback {
+        ctx: &ctx,
+        id: callback.id.clone(),
+        chat_id: message.chat.get_id(),
+        parent_message: message.message_id,
+        sender_id: callback.from.id,
+    };
+
+    let data = callback.data.clone().unwrap_or_default();
+    let Some(action) = CallbackAction::parse(&data) else {
         // Anyway, on no-sense command reply with the empty message
         // to remove the loading icon next to the button
-        let res = ctx
-            .api
-            .answer_callback_query(AnswerCallbackQuery {
-                callback_query_id: callback.id.clone(),
-                cache_time: None,
-                show_alert: false,
-                text: None,
-                url: None,
-            })
-            .await;
-        if res.is_err() {
-            error!("[callback handler] {}", res.err().unwrap());
-        }
+        info!("[callback handler] invalid callback data: {data}");
+        cb.answer(None).await;
         return;
-    }
-
-    // always check for the bot being administrato of the chan
-    // identified by chat_id.
-    // In case of errors, admins sends a message to the user
-    // and this list is empty.
-    let admins = channels::admins(&ctx, chan_id, sender_id).await;
-    if admins.is_empty() {
-        return;
-    }
-
-    if main {
-        delete_message(&ctx, chat_id, parent_message).await;
-        display_main_commands(&ctx, sender_id).await;
-        return;
-    }
-
-    let chan = {
-        let guard = ctx.data.read();
-        let map = guard.get::<DBKey>().expect("db");
-        let conn = map.get().unwrap();
-
-        let mut stmt = conn
-            .prepare("SELECT link, name, registered_by FROM channels WHERE id = ?")
-            .unwrap();
-
-        let channel = stmt
-            .query_map(params![chan_id], |row| {
-                Ok(Channel {
-                    id: chan_id,
-                    link: row.get(0)?,
-                    name: row.get(1)?,
-                    registered_by: row.get(2)?,
-                })
-            })
-            .unwrap()
-            .map(std::result::Result::unwrap)
-            .next()
-            .unwrap();
-        Some(channel)
     };
 
-    if chan.is_none() {
+    let chan_id = match action {
+        CallbackAction::Refuse => {
+            cb.answer(Some("Ok, doing nothing.")).await;
+            cb.delete_parent().await;
+            return;
+        }
+        CallbackAction::Main(_) => {
+            cb.answer(None).await;
+            cb.delete_parent().await;
+            display_main_commands(&ctx, cb.sender_id).await;
+            return;
+        }
+        // All the other actions refer to a channel
+        _ => action.chan().unwrap_or_default(),
+    };
+
+    let Some(chan) = channels::get(&ctx, chan_id) else {
+        cb.answer(Some("This group/channel is not registered."))
+            .await;
+        return;
+    };
+
+    if action.requires_ownership() && chan.registered_by != cb.sender_id {
+        error!(
+            "[callback handler] user {} tried to {:?} without owning the channel",
+            cb.sender_id, action
+        );
+        cb.answer(Some("You are not the owner of this group/channel."))
+            .await;
         return;
     }
-    let chan = chan.unwrap();
 
-    if accepted {
-        // getChatMember always returns a ChatMember, even if the user never joined the chan.
-        // if the request fails, the user does not exists and we should exit
-        // if the request is ok, we need to check the type of the ChatMember
-        let member = ctx
-            .api
-            .get_chat_member(GetChatMember {
-                chat_id: chan.id,
-                user_id: sender_id,
-            })
-            .await;
+    // always check for the bot being administrator of the chan.
+    // In case of errors, admins sends a message to the user
+    // and this list is empty.
+    if channels::admins(&ctx, chan.id, cb.sender_id)
+        .await
+        .is_empty()
+    {
+        cb.answer(None).await;
+        return;
+    }
 
-        let member_joined = |m: ChatMember| -> bool {
-            match m {
-                ChatMember::Administrator(_)
-                | ChatMember::Creator(_)
-                | ChatMember::Member(_)
-                | ChatMember::Restricted(_) => true,
-                ChatMember::Kicked(_) | ChatMember::Left(_) => false,
+    match action {
+        CallbackAction::Accept {
+            source, contest, ..
+        } => accept(&cb, &chan, source, contest).await,
+        CallbackAction::Manage(_) => {
+            cb.answer(None).await;
+            cb.back_to_manage_menu(&chan).await;
+        }
+        CallbackAction::Start(_) => {
+            let contests = contests::get_all(&ctx, chan.id)
+                .into_iter()
+                .filter(|c| c.started_at.is_none())
+                .collect::<Vec<Contest>>();
+            if contests.is_empty() {
+                cb.answer(Some("You have no contests to start!")).await;
+            } else {
+                cb.select_contest(
+                    "Select the contest to start",
+                    "start_contest",
+                    &chan,
+                    &contests,
+                )
+                .await;
             }
-        };
-        match member {
-            Ok(m) => {
-                if member_joined(m) {
-                    let text = format!(
-                        "You are already a member of [{}]({})\\.",
-                        escape_markdown(&chan.name.to_string(), None),
-                        chan.link
-                    );
-                    let mut reply = SendMessage::new(sender_id, &text);
-                    reply.set_parse_mode(&ParseMode::MarkdownV2);
-                    let res = ctx.api.send_message(reply).await;
-                    if res.is_err() {
-                        let err = res.err().unwrap();
-                        error!("[already member] {}", err);
-                    }
-                    remove_loading_icon(&ctx, &callback.id, None).await;
+        }
+        CallbackAction::Stop(_) => {
+            let contests = contests::get_all(&ctx, chan.id)
+                .into_iter()
+                .filter(|c| c.started_at.is_some() && !c.stopped)
+                .collect::<Vec<Contest>>();
+            if contests.is_empty() {
+                cb.answer(Some("You have no contests to stop!")).await;
+            } else {
+                cb.select_contest(
+                    "Select the contest to stop",
+                    "stop_contest",
+                    &chan,
+                    &contests,
+                )
+                .await;
+            }
+        }
+        CallbackAction::Delete(_) => {
+            let contests = contests::get_all(&ctx, chan.id);
+            if contests.is_empty() {
+                cb.answer(Some("You have no contests to delete!")).await;
+            } else {
+                cb.select_contest(
+                    "Select the contest to delete",
+                    "delete_contest",
+                    &chan,
+                    &contests,
+                )
+                .await;
+            }
+        }
+        CallbackAction::Create(_) => create(&cb, &chan).await,
+        CallbackAction::List(_) => list(&cb, &chan).await,
+        CallbackAction::StartContest { contest, .. }
+        | CallbackAction::StopContest { contest, .. }
+        | CallbackAction::DeleteContest { contest, .. } => {
+            let c = match contests::get(&ctx, contest) {
+                Some(c) if c.chan == chan.id => c,
+                _ => {
+                    cb.answer(Some("This contest does not exist (anymore)."))
+                        .await;
                     return;
                 }
-            }
-            Err(err) => {
-                let text = escape_markdown(&format!("{err}"), None);
-                let mut reply = SendMessage::new(sender_id, &text);
-                reply.set_parse_mode(&ParseMode::MarkdownV2);
-                let res = ctx.api.send_message(reply).await;
-                if res.is_err() {
-                    let err = res.err().unwrap();
-                    error!("[already member] {}", err);
-                }
-                remove_loading_icon(&ctx, &callback.id, None).await;
-                return;
-            }
-        }
-
-        let res = ctx
-            .api
-            .answer_callback_query(AnswerCallbackQuery {
-                callback_query_id: callback.id.clone(),
-                cache_time: None,
-                show_alert: false,
-                text: None,
-                url: None,
-            })
-            .await;
-        if res.is_err() {
-            error!("[callback handler] {}", res.err().unwrap());
-        }
-        let text = format!(
-            "Please join \u{1f449} [{}]({}) within the next 10 seconds\\.",
-            escape_markdown(&chan.name.to_string(), None),
-            chan.link
-        );
-        let mut reply = SendMessage::new(sender_id, &text);
-        reply.set_parse_mode(&ParseMode::MarkdownV2);
-        let res = ctx.api.send_message(reply).await;
-        if res.is_err() {
-            let err = res.err().unwrap();
-            error!("[please join] {}", err);
-        }
-
-        sleep(Duration::from_secs(10)).await;
-        let member = ctx
-            .api
-            .get_chat_member(GetChatMember {
-                chat_id: chan.id,
-                user_id: sender_id,
-            })
-            .await;
-
-        // The unwrap is likely to not fail, since the previous request is identical and succeded
-        let joined = member_joined(member.unwrap());
-        if joined {
-            info!("Refer OK!");
-            let c = contests::get(&ctx, contest_id);
-            if c.is_none() {
-                error!("[refer ok] Invalid contest passed in url");
-                let res = ctx
-                    .api
-                    .send_message(SendMessage::new(
-                        sender_id,
-                        "You joined the channel but the contest does not exist.",
-                    ))
-                    .await;
-                if res.is_err() {
-                    let err = res.err().unwrap();
-                    error!("[failed to insert invitation] {}", err);
-                }
-            } else {
-                let c = c.unwrap();
-                let now: DateTime<Utc> = Utc::now();
-                if now > c.end {
-                    info!("Joining with expired contest");
-                    let res = ctx
-                        .api
-                        .send_message(SendMessage::new(
-                            sender_id,
-                            "You joined the group/channel but the contest is finished",
-                        ))
-                        .await;
-                    if res.is_err() {
-                        let err = res.err().unwrap();
-                        error!("[failed to insert invitation] {}", err);
-                    }
-                } else {
-                    let res = {
-                        let guard = ctx.data.read();
-                        let map = guard.get::<DBKey>().expect("db");
-                        let conn = map.get().unwrap();
-                        conn.execute(
-                            "INSERT INTO invitations(source, dest, chan, contest) VALUES(?, ?, ?, ?)",
-                            params![source, dest, chan.id, contest_id],
-                        )
-                    };
-                    if res.is_err() {
-                        let err = res.err().unwrap();
-                        error!("[insert invitation] {}", err);
-                        let res = ctx
-                            .api
-                            .send_message(SendMessage::new(
-                                sender_id,
-                                "Failed to insert invitation: this invitation might already exist!",
-                            ))
-                            .await;
-                        if res.is_err() {
-                            let err = res.err().unwrap();
-                            error!("[failed to insert invitation] {}", err);
-                        }
-                    } else {
-                        let text = format!(
-                            "You joined [{}]({}) \u{1f917}",
-                            escape_markdown(&chan.name.to_string(), None),
-                            chan.link
-                        );
-                        let mut reply = SendMessage::new(sender_id, &text);
-                        reply.set_parse_mode(&ParseMode::MarkdownV2);
-                        let res = ctx.api.send_message(reply).await;
-                        if res.is_err() {
-                            let err = res.err().unwrap();
-                            error!("[joined send] {}", err);
-                        }
-                    }
-                }
-            }
-        } else {
-            info!("User not joined the channel after 10 seconds...");
-            let text = escape_markdown("You haven't joined the channel within 10 seconds :(", None);
-            let mut reply = SendMessage::new(sender_id, &text);
-            reply.set_parse_mode(&ParseMode::MarkdownV2);
-            let res = ctx.api.send_message(reply).await;
-            if res.is_err() {
-                let err = res.err().unwrap();
-                error!("[not join] {}", err);
-            }
-        }
-        delete_message(&ctx, chat_id, parent_message).await;
-    }
-
-    if manage {
-        remove_loading_icon(&ctx, &callback.id, None).await;
-        display_manage_menu(&ctx, chat_id, &chan).await;
-        delete_message(&ctx, chat_id, parent_message).await;
-    }
-
-    if start {
-        let contests = contests::get_all(&ctx, chan.id)
-            .into_iter()
-            .filter(|c| c.started_at.is_none())
-            .collect::<Vec<Contest>>();
-        if contests.is_empty() {
-            remove_loading_icon(&ctx, &callback.id, Some("You have no contests to start!")).await;
-        } else {
-            let mut reply = SendMessage::new(
-                sender_id,
-                &escape_markdown("Select the contest to start", None),
-            );
-            let mut partition_size: usize = contests.len() / 2;
-            if partition_size < 2 {
-                partition_size = 1;
-            }
-            let inline_keyboard: Vec<Vec<InlineKeyboardButton>> = contests
-                .chunks(partition_size)
-                .map(|chunk| {
-                    chunk
-                        .iter()
-                        .map(|contest| InlineKeyboardButton {
-                            text: contest.name.clone(),
-                            // delete_contest, channel id, contest id
-                            callback_data: Some(format!(
-                                "start_contest {} {}",
-                                chan.id, contest.id
-                            )),
-                            callback_game: None,
-                            login_url: None,
-                            pay: None,
-                            switch_inline_query: None,
-                            switch_inline_query_current_chat: None,
-                            url: None,
-                        })
-                        .collect()
-                })
-                .collect();
-            reply.set_reply_markup(&ReplyMarkup::InlineKeyboardMarkup(InlineKeyboardMarkup {
-                inline_keyboard,
-            }));
-            reply.set_parse_mode(&ParseMode::MarkdownV2);
-
-            let res = ctx.api.send_message(reply).await;
-            if res.is_err() {
-                let err = res.err().unwrap();
-                error!("[start send] {}", err);
-            }
-            remove_loading_icon(&ctx, &callback.id, None).await;
-            delete_message(&ctx, chat_id, parent_message).await;
-        };
-    }
-
-    if stop {
-        let contests = contests::get_all(&ctx, chan.id)
-            .into_iter()
-            .filter(|c| c.started_at.is_some() && !c.stopped)
-            .collect::<Vec<Contest>>();
-        if contests.is_empty() {
-            remove_loading_icon(&ctx, &callback.id, Some("You have no contests to stop!")).await;
-        } else {
-            let mut reply = SendMessage::new(
-                chat_id,
-                &escape_markdown("Select the contest to stop", None),
-            );
-            let mut partition_size: usize = contests.len() / 2;
-            if partition_size < 2 {
-                partition_size = 1;
-            }
-            let inline_keyboard: Vec<Vec<InlineKeyboardButton>> = contests
-                .chunks(partition_size)
-                .map(|chunk| {
-                    chunk
-                        .iter()
-                        .map(|contest| InlineKeyboardButton {
-                            text: contest.name.clone(),
-                            // stop_contest, channel id, contest id
-                            callback_data: Some(format!("stop_contest {} {}", chan.id, contest.id)),
-                            callback_game: None,
-                            login_url: None,
-                            pay: None,
-                            switch_inline_query: None,
-                            switch_inline_query_current_chat: None,
-                            url: None,
-                        })
-                        .collect()
-                })
-                .collect();
-            reply.set_reply_markup(&ReplyMarkup::InlineKeyboardMarkup(InlineKeyboardMarkup {
-                inline_keyboard,
-            }));
-            reply.set_parse_mode(&ParseMode::MarkdownV2);
-
-            let res = ctx.api.send_message(reply).await;
-            if res.is_err() {
-                let err = res.err().unwrap();
-                error!("[create send]  {}", err);
-            }
-            remove_loading_icon(&ctx, &callback.id, None).await;
-            delete_message(&ctx, chat_id, parent_message).await;
-        };
-    }
-
-    if stop_contest {
-        // Clean up ranks from users that joined and then left the channel
-        let c = contests::get(&ctx, contest_id).unwrap();
-        if c.stopped {
-            let reply = SendMessage::new(chat_id, "Contest already stopped. Doing nothing.");
-            let res = ctx.api.send_message(reply).await;
-            if res.is_err() {
-                let err = res.err().unwrap();
-                error!("[stop send] {}", err);
-            }
-            display_manage_menu(&ctx, chat_id, &chan).await;
-            delete_message(&ctx, chat_id, parent_message).await;
-        } else {
-            contests::validate_users(&ctx, &c).await;
-
-            // Stop contest on db
-            let c = {
-                let guard = ctx.data.read();
-                let map = guard.get::<DBKey>().expect("db");
-                let conn = map.get().unwrap();
-                let mut stmt = conn.prepare("UPDATE contests SET stopped = TRUE WHERE id = ? RETURNING name, prize, end, started_at").unwrap();
-                let mut iter = stmt
-                    .query_map(params![contest_id], |row| {
-                        Ok(Contest {
-                            id: contest_id,
-                            name: row.get(0)?,
-                            prize: row.get(1)?,
-                            end: row.get(2)?,
-                            started_at: row.get(3)?,
-                            stopped: true,
-                            chan: chan.id,
-                        })
-                    })
-                    .unwrap();
-                iter.next().unwrap().unwrap()
             };
-
-            // Create rank
-            let rank = contests::ranking(&ctx, &c);
-            if rank.is_empty() {
-                // No one partecipated in the challenge
-                let reply = SendMessage::new(
-                    sender_id,
-                    "No one partecipated to the challenge. Doing nothing.",
-                );
-                let res = ctx.api.send_message(reply).await;
-                if res.is_err() {
-                    let err = res.err().unwrap();
-                    error!("[stop send] {}", err);
-                }
-                display_manage_menu(&ctx, chat_id, &chan).await;
-                delete_message(&ctx, chat_id, parent_message).await;
-            } else {
-                // Send top-10 to the channel and pin the message
-                let mut m = format!("\u{1f3c6} Contest ({}) finished \u{1f3c6}\n\n\n", c.name);
-                let winner = rank[0].user.clone();
-                for row in rank {
-                    let user = row.user;
-                    let rank = row.rank;
-                    let invites = row.invites;
-                    if rank == 1 {
-                        m += "\u{1f947}#1!";
-                    } else if rank <= 3 {
-                        m += &format!("\u{1f3c6} #{rank}");
-                    } else {
-                        m += &format!("#{rank}");
-                    }
-
-                    m += &format!(
-                        " {}{}{} - {}\n",
-                        user.first_name,
-                        match user.last_name {
-                            Some(last_name) => format!(" {last_name}"),
-                            None => String::new(),
-                        },
-                        match user.username {
-                            Some(username) => format!(" ({username})"),
-                            None => String::new(),
-                        },
-                        invites
-                    );
-                }
-                m += &format!(
-                    "\n\nThe prize ({}) is being delivered to our champion \u{1f947}. Congratulations!!",
-                    c.prize
-                );
-
-                m = escape_markdown(&m, None);
-
-                let mut reply = SendMessage::new(c.chan, &m);
-                reply.set_parse_mode(&ParseMode::MarkdownV2);
-                let res = ctx.api.send_message(reply).await;
-                if res.is_err() {
-                    let err = res.unwrap_err();
-                    error!("[send message] {}", err);
-                } else {
-                    // Pin message
-                    let res = ctx
-                        .api
-                        .pin_chat_message(PinChatMessage {
-                            chat_id: c.chan,
-                            message_id: res.unwrap().message_id,
-                            disable_notification: false,
-                        })
-                        .await;
-                    if res.is_err() {
-                        let err = res.unwrap_err();
-                        error!("[stop pin message] {}", err);
-                        let reply = SendMessage::new(sender_id, &err.to_string());
-                        let res = ctx.api.send_message(reply).await;
-                        if res.is_err() {
-                            error!("[stop pin message2] {}", res.unwrap_err());
-                        }
-                    }
-                }
-
-                // Put into communication the bot user and the winner
-                let direct_communication = winner.username.is_some();
-                let text = if direct_communication {
-                    let username = winner.username.unwrap();
-                    format!("The winner usename is @{username}. Get in touch and send the prize!")
-                } else {
-                    "The winner has no username. It means you can communicate only through the bot.\n\n\
-                Write NOW a message that will be delivered to the winner (if you can, just send the prize!).\n\n
-                NOTE: You can only send up to one message, hence a good idea is to share your username with the winner\
-                in order to make they start a commucation with you in private.".to_string()
-                };
-                let mut reply = SendMessage::new(sender_id, &escape_markdown(&text, None));
-                reply.set_parse_mode(&ParseMode::MarkdownV2);
-                let res = ctx.api.send_message(reply).await;
-                if res.is_err() {
-                    let err = res.err().unwrap();
-                    error!("[stop send] {}", err);
-                }
-                if !direct_communication {
-                    // Outside of FSM
-                    let res = {
-                        let guard = ctx.data.read();
-                        let map = guard.get::<DBKey>().expect("db");
-                        let conn = map.get().unwrap();
-                        // add user to contact, the owner (me), the contest
-                        // in order to add more constraint to verify outside of this FMS
-                        // to validate and put the correct owner in contact with the correct winner
-                        conn.execute(
-                            "INSERT INTO being_contacted_users(user, owner) VALUES(?, ?)",
-                            params![winner.id, sender_id],
-                        )
-                    };
-
-                    if res.is_err() {
-                        let err = res.err().unwrap();
-                        error!("[insert being_contacted_users] {}", err);
-                    }
-                }
+            match action {
+                CallbackAction::StartContest { .. } => start_contest(&cb, &chan, &c).await,
+                CallbackAction::StopContest { .. } => stop_contest(&cb, &chan, &c).await,
+                _ => delete_contest(&cb, &chan, &c).await,
             }
         }
+        CallbackAction::Refuse | CallbackAction::Main(_) => unreachable!("handled above"),
+    }
+}
 
-        remove_loading_icon(&ctx, &callback.id, None).await;
+/// Returns the `ChatMember` of the `user_id` in the `chan`.
+async fn chat_member(
+    ctx: &Context,
+    chan: i64,
+    user_id: i64,
+) -> telexide_fork::Result<telexide_fork::model::ChatMember> {
+    ctx.api
+        .get_chat_member(GetChatMember {
+            chat_id: chan,
+            user_id,
+        })
+        .await
+}
+
+/// The invited user (`cb.sender_id`) accepted the invitation of the `source` user.
+async fn accept(cb: &Callback<'_>, chan: &Channel, source: i64, contest_id: i64) {
+    let ctx = cb.ctx;
+    let sender_id = cb.sender_id;
+    let chan_link = markdown_link(&chan.name, &chan.link);
+
+    let contest = match contests::get(ctx, contest_id) {
+        Some(c) if c.chan == chan.id => c,
+        _ => {
+            cb.answer(Some("This contest does not exist (anymore)."))
+                .await;
+            return;
+        }
+    };
+    if contest.started_at.is_none() || contest.stopped || Utc::now() > contest.end {
+        cb.answer(Some("This contest is not active.")).await;
+        return;
+    }
+    if source == sender_id {
+        cb.answer(Some("You can't invite yourself!")).await;
+        return;
     }
 
-    if create {
-        let now: DateTime<Utc> = Utc::now();
-        let mut reply = SendMessage::new(
-            sender_id,
-            &escape_markdown(
-                &format!(
-                    "Write a single message with every required info on a new line\n\n\
-                Contest name\n\
-                End date (YYYY-MM-DD hh:mm TZ)\n\
-                Prize\n\n\
-                For example a valid message is (note the GMT+1 timezone written as +01):\n\n\
-                {month_string} {year}\n\
-                {year}-{month}-28 20:00 +01\n\
-                Amazon 50\u{20ac} Gift Card\n",
-                    year = now.format("%Y"),
-                    month = now.format("%m"),
-                    month_string = now.format("%B")
+    // getChatMember always returns a ChatMember, even if the user never joined the chan.
+    // if the request fails, the user does not exists and we should exit
+    // if the request is ok, we need to check the type of the ChatMember
+    match chat_member(ctx, chan.id, sender_id).await {
+        Ok(m) if channels::is_member(&m) => {
+            let text = format!("You are already a member of {chan_link}\\.");
+            send_markdown(ctx, sender_id, &text, "already member").await;
+            cb.answer(None).await;
+            return;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            error!("[accept] get_chat_member: {err}");
+            send_text(ctx, sender_id, &err.to_string(), "already member").await;
+            cb.answer(None).await;
+            return;
+        }
+    }
+
+    cb.answer(None).await;
+    let text = format!("Please join \u{1f449} {chan_link} within the next 10 seconds\\.");
+    send_markdown(ctx, sender_id, &text, "please join").await;
+
+    sleep(Duration::from_secs(10)).await;
+
+    let joined = match chat_member(ctx, chan.id, sender_id).await {
+        Ok(m) => channels::is_member(&m),
+        Err(err) => {
+            error!("[accept] get_chat_member after join: {err}");
+            false
+        }
+    };
+    if joined {
+        info!("Refer OK!");
+        let res = store::insert_invitation(&db(ctx), source, sender_id, chan.id, contest.id);
+        if let Err(err) = res {
+            error!("[insert invitation] {err}");
+            send_text(
+                ctx,
+                sender_id,
+                "Failed to insert invitation: this invitation might already exist!",
+                "failed to insert invitation",
+            )
+            .await;
+        } else {
+            let text = format!("You joined {chan_link} \u{1f917}");
+            send_markdown(ctx, sender_id, &text, "joined send").await;
+        }
+    } else {
+        info!("User not joined the channel after 10 seconds...");
+        let text = escape_markdown("You haven't joined the channel within 10 seconds :(", None);
+        send_markdown(ctx, sender_id, &text, "not join").await;
+    }
+    cb.delete_parent().await;
+}
+
+/// The owner wants to create a new contest for the `chan`.
+async fn create(cb: &Callback<'_>, chan: &Channel) {
+    let now: DateTime<Utc> = Utc::now();
+    let text = escape_markdown(
+        &format!(
+            "Write a single message with every required info on a new line\n\n\
+            Contest name\n\
+            End date (YYYY-MM-DD hh:mm TZ)\n\
+            Prize\n\n\
+            For example a valid message is (note the GMT+1 timezone written as +01):\n\n\
+            {month_string} {year}\n\
+            {year}-{month}-28 20:00 +01\n\
+            Amazon 50\u{20ac} Gift Card\n",
+            year = now.format("%Y"),
+            month = now.format("%m"),
+            month_string = now.format("%B")
+        ),
+        None,
+    );
+    send_markdown(cb.ctx, cb.sender_id, &text, "create send").await;
+
+    // adding chan to being_managed_channels since the raw
+    // reply falls outiside this FSM
+    if let Err(err) = store::set_managed_channel(&db(cb.ctx), chan.id) {
+        error!("[insert being_managed_channels] {err}");
+    }
+
+    cb.answer(None).await;
+    cb.delete_parent().await;
+}
+
+/// Shows the contests of the `chan`.
+async fn list(cb: &Callback<'_>, chan: &Channel) {
+    let ctx = cb.ctx;
+    let contests = contests::get_all(ctx, chan.id);
+    if contests.is_empty() {
+        cb.answer(Some(
+            "You don't have any active or past contests for this group/channel!",
+        ))
+        .await;
+        return;
+    }
+
+    let mut table = Table::new("{:<} | {:<} | {:<} | {:<} | {:<} | {:<}");
+    table.add_row(
+        Row::new()
+            .with_cell("Name")
+            .with_cell("End")
+            .with_cell("Prize")
+            .with_cell("Started")
+            .with_cell("Stopped")
+            .with_cell("Users"),
+    );
+    for contest in &contests {
+        table.add_row(
+            Row::new()
+                .with_cell(&contest.name)
+                .with_cell(contest.end)
+                .with_cell(&contest.prize)
+                .with_cell(match contest.started_at {
+                    Some(x) => format!("{x}"),
+                    None => "No".to_string(),
+                })
+                .with_cell(if contest.stopped { "Yes" } else { "No" })
+                .with_cell(contests::count_users(ctx, contest)),
+        );
+    }
+    let text = format!(
+        "```\n{}```\n\n{}",
+        escape_markdown(&table.to_string(), Some("pre")),
+        escape_markdown(
+            "Dates are all converted to UTC timezone.\nBetter view on desktop.",
+            None
+        )
+    );
+    send_markdown(ctx, cb.sender_id, &text, "list contests").await;
+    cb.answer(None).await;
+    cb.back_to_manage_menu(chan).await;
+}
+
+/// Deletes the contest `c`.
+async fn delete_contest(cb: &Callback<'_>, chan: &Channel, c: &Contest) {
+    let text = match store::delete_contest(&db(cb.ctx), c.id) {
+        Err(err) => {
+            error!("[delete from contests] {err}");
+            format!(
+                "Error: {err}. You can't delete a contest with already some partecipant, this is unfair!"
+            )
+        }
+        Ok(_) => "Done!".to_string(),
+    };
+    send_text(cb.ctx, cb.sender_id, &text, "send message delete contest").await;
+    cb.answer(None).await;
+    cb.back_to_manage_menu(chan).await;
+}
+
+/// Sends the markdown `text` to the `chan` and pins it. Errors are reported to the
+/// `owner`.
+async fn send_and_pin(ctx: &Context, chan: i64, owner: i64, text: &str) {
+    let Some(message_id) = send_markdown(ctx, chan, text, "send to channel").await else {
+        send_text(
+            ctx,
+            owner,
+            "Unable to send the message to the group/channel.",
+            "send to channel",
+        )
+        .await;
+        return;
+    };
+    let res = ctx
+        .api
+        .pin_chat_message(PinChatMessage {
+            chat_id: chan,
+            message_id,
+            disable_notification: false,
+        })
+        .await;
+    if let Err(err) = res {
+        error!("[pin message] {err}");
+        send_text(ctx, owner, &err.to_string(), "pin message2").await;
+    }
+}
+
+/// Starts the contest `c` and posts (and pins) the contest message in the `chan`.
+async fn start_contest(cb: &Callback<'_>, chan: &Channel, c: &Contest) {
+    let ctx = cb.ctx;
+    let res = store::start_contest(&db(ctx), c.id, Utc::now());
+    match res {
+        Ok(Some(c)) => {
+            send_text(ctx, cb.sender_id, "Contest started!", "send message").await;
+            // Send message in the channel, indicating the contest name
+            // the end date, the prize, and pin it on top until the end date comes
+            // or the contest is stopped or deleted
+            let link = bot_link(&bot_name(ctx), &join_param(c.id));
+            let text = format!(
+                "{title}\n\n{rules} *{prize}*\n{disclaimer}\n\n{bot_link}",
+                title = escape_markdown(
+                    &format!(
+                        "\u{1f525}{name} contest \u{1f525}\nWho invites more friends wins a {prize}!",
+                        prize = c.prize,
+                        name = c.name
+                    ),
+                    None
                 ),
-                None,
-            ),
-        );
-        reply.set_parse_mode(&ParseMode::MarkdownV2);
-
-        let res = ctx.api.send_message(reply).await;
-        if res.is_err() {
-            let err = res.err().unwrap();
-            error!("[create send] {}", err);
-        }
-
-        // adding chan to being_managed_channels since the raw
-        // reply falls outiside this FSM
-        let res = {
-            let guard = ctx.data.read();
-            let map = guard.get::<DBKey>().expect("db");
-            let conn = map.get().unwrap();
-            conn.execute(
-                "INSERT INTO being_managed_channels(chan) VALUES(?)",
-                params![chan.id],
-            )
-        };
-
-        if res.is_err() {
-            let err = res.err().unwrap();
-            error!("[insert being_managed_channels] {}", err);
-        }
-
-        remove_loading_icon(&ctx, &callback.id, None).await;
-        delete_message(&ctx, chat_id, parent_message).await;
-    }
-
-    if delete {
-        let contests = contests::get_all(&ctx, chan.id);
-        if contests.is_empty() {
-            remove_loading_icon(&ctx, &callback.id, Some("You have no contests to delete!")).await;
-        } else {
-            let mut reply = SendMessage::new(
-                sender_id,
-                &escape_markdown("Select the contest to delete", None),
+                rules = escape_markdown(
+                    &format!(
+                        "1. Start the contest bot using the link below\n\
+                        2. The bot gives you a link\n\
+                        3. Share the link with your friends!\n\n\
+                        At the end of the contest ({end_date}) the user that referred more friends \
+                        will win a",
+                        end_date = c.end
+                    ),
+                    None
+                ),
+                prize = escape_markdown(&c.prize, None),
+                disclaimer = escape_markdown("You can check your rank with the /rank command", None),
+                bot_link = escape_markdown(&link, None),
             );
-            let mut partition_size: usize = contests.len() / 2;
-            if partition_size < 2 {
-                partition_size = 1;
-            }
-            let inline_keyboard: Vec<Vec<InlineKeyboardButton>> = contests
-                .chunks(partition_size)
-                .map(|chunk| {
-                    chunk
-                        .iter()
-                        .map(|contest| InlineKeyboardButton {
-                            text: contest.name.clone(),
-                            // delete_contest, channel id, contest id
-                            callback_data: Some(format!(
-                                "delete_contest {} {}",
-                                chan.id, contest.id
-                            )),
-                            callback_game: None,
-                            login_url: None,
-                            pay: None,
-                            switch_inline_query: None,
-                            switch_inline_query_current_chat: None,
-                            url: None,
-                        })
-                        .collect()
-                })
-                .collect();
-            reply.set_reply_markup(&ReplyMarkup::InlineKeyboardMarkup(InlineKeyboardMarkup {
-                inline_keyboard,
-            }));
-            reply.set_parse_mode(&ParseMode::MarkdownV2);
-
-            let res = ctx.api.send_message(reply).await;
-            if res.is_err() {
-                let err = res.err().unwrap();
-                error!("[create send] {}", err);
-            }
-            remove_loading_icon(&ctx, &callback.id, None).await;
-            delete_message(&ctx, chat_id, parent_message).await;
-        };
-    }
-
-    if list {
-        let text = {
-            let contests = contests::get_all(&ctx, chan.id);
-            let mut text: String = String::new();
-            if !contests.is_empty() {
-                text += "```\n";
-                let mut table = Table::new("{:<} | {:<} | {:<} | {:<} | {:<} | {:<}");
-                table.add_row(
-                    Row::new()
-                        .with_cell("Name")
-                        .with_cell("End")
-                        .with_cell("Prize")
-                        .with_cell("Started")
-                        .with_cell("Stopped")
-                        .with_cell("Users"),
-                );
-                for (_, contest) in contests.iter().enumerate() {
-                    let users = contests::count_users(&ctx, contest);
-                    table.add_row(
-                        Row::new()
-                            .with_cell(&contest.name)
-                            .with_cell(contest.end)
-                            .with_cell(&contest.prize)
-                            .with_cell(match contest.started_at {
-                                Some(x) => format!("{x}"),
-                                None => "No".to_string(),
-                            })
-                            .with_cell(if contest.stopped {
-                                "Yes".to_string()
-                            } else {
-                                "No".to_string()
-                            })
-                            .with_cell(users),
-                    );
-                }
-                text += &format!(
-                    "{}```\n\n{}",
-                    table,
-                    escape_markdown(
-                        "Dates are all converted to UTC timezone.\nBetter view on desktop.",
-                        None
-                    )
-                );
-            }
-            text
-        };
-
-        if text.is_empty() {
-            remove_loading_icon(
-                &ctx,
-                &callback.id,
-                Some("You don't have any active or past contests for this group/channel!"),
+            send_and_pin(ctx, c.chan, cb.sender_id, &text).await;
+        }
+        Ok(None) => {
+            send_text(
+                ctx,
+                cb.sender_id,
+                "You can't start an already started contest.",
+                "send message",
             )
             .await;
-        } else {
-            let mut reply = SendMessage::new(sender_id, &text);
-            reply.set_parse_mode(&ParseMode::MarkdownV2);
-
-            let res = ctx.api.send_message(reply).await;
-
-            if res.is_err() {
-                let err = res.err().unwrap();
-                error!("[list contests] {}", err);
-            }
-            remove_loading_icon(&ctx, &callback.id, None).await;
-
-            display_manage_menu(&ctx, chat_id, &chan).await;
-            delete_message(&ctx, chat_id, parent_message).await;
+        }
+        Err(err) => {
+            error!("[update/start contest] {err}");
+            send_text(ctx, cb.sender_id, &err.to_string(), "send message").await;
         }
     }
+    cb.answer(None).await;
+    cb.back_to_manage_menu(chan).await;
+}
 
-    if delete_contest {
-        let res = {
-            let guard = ctx.data.read();
-            let map = guard.get::<DBKey>().expect("db");
-            let conn = map.get().unwrap();
-            let mut stmt = conn.prepare("DELETE FROM contests WHERE id = ?").unwrap();
-            stmt.execute(params![contest_id])
-        };
-        let text = if res.is_err() {
-            let err = res.unwrap_err();
-            error!("[delete from contests] {}", err);
-            format!("Error: {err}. You can't stop a contest with already some partecipant, this is unfair!")
-        } else {
-            "Done!".to_string()
-        };
-        let res = ctx
-            .api
-            .send_message(SendMessage::new(sender_id, &text))
-            .await;
-        if res.is_err() {
-            let err = res.err().unwrap();
-            error!("[send message delete contest] {}", err);
-        }
+/// Returns the message (not escaped) with the final ranking of the contest.
+#[must_use]
+pub fn ranking_message(c: &Contest, rank: &[crate::persistence::types::Rank]) -> String {
+    let mut m = format!("\u{1f3c6} Contest ({}) finished \u{1f3c6}\n\n\n", c.name);
+    for row in rank {
+        let _ = writeln!(
+            m,
+            "{} {} - {}",
+            rank_label(row.rank),
+            display_name(&row.user),
+            row.invites
+        );
+    }
+    let _ = write!(
+        m,
+        "\n\nThe prize ({}) is being delivered to our champion \u{1f947}. Congratulations!!",
+        c.prize
+    );
+    m
+}
 
-        remove_loading_icon(&ctx, &callback.id, None).await;
-        display_manage_menu(&ctx, chat_id, &chan).await;
-        delete_message(&ctx, chat_id, parent_message).await;
+/// Stops the contest `c`, removes the users that left the channel, and announces the winner.
+async fn stop_contest(cb: &Callback<'_>, chan: &Channel, c: &Contest) {
+    let ctx = cb.ctx;
+    let sender_id = cb.sender_id;
+    if c.stopped {
+        send_text(
+            ctx,
+            sender_id,
+            "Contest already stopped. Doing nothing.",
+            "stop send",
+        )
+        .await;
+        cb.answer(None).await;
+        cb.back_to_manage_menu(chan).await;
+        return;
     }
 
-    if start_contest {
-        // if contest_id is not valid, this panics (that's ok, the user is doing nasty things)
-        let c = contests::get(&ctx, contest_id).unwrap();
-        if c.started_at.is_some() {
-            let text = "You can't start an already started contest.";
-            let res = ctx
-                .api
-                .send_message(SendMessage::new(sender_id, text))
-                .await;
-            if res.is_err() {
-                let err = res.err().unwrap();
-                error!("[send message] {}", err);
-            }
-        } else {
-            let c = {
-                let now: DateTime<Utc> = Utc::now();
-                let guard = ctx.data.read();
-                let map = guard.get::<DBKey>().expect("db");
-                let conn = map.get().unwrap();
-                let mut stmt = conn.prepare("UPDATE contests SET started_at = ? WHERE id = ? RETURNING name, prize, end").unwrap();
-                let mut iter = stmt
-                    .query_map(params![now, contest_id], |row| {
-                        Ok(Contest {
-                            id: contest_id,
-                            name: row.get(0)?,
-                            prize: row.get(1)?,
-                            end: row.get(2)?,
-                            started_at: Some(now),
-                            stopped: false,
-                            chan: chan.id,
-                        })
-                    })
-                    .unwrap();
-                iter.next().unwrap()
-            };
-            let text = if c.is_err() {
-                let err = c.as_ref().err().unwrap();
-                error!("[update/start contest] {}", err);
-                err.to_string()
-            } else {
-                "Contest started!".to_string()
-            };
-            let res = ctx
-                .api
-                .send_message(SendMessage::new(sender_id, &text))
-                .await;
-            if res.is_err() {
-                let err = res.err().unwrap();
-                error!("[send message] {}", err);
-            }
+    // Clean up ranks from users that joined and then left the channel
+    contests::validate_users(ctx, c).await;
 
-            if c.is_ok() {
-                let c = c.unwrap();
-                // Send message in the channel, indicating the contest name
-                // the end date, the prize, and pin it on top until the end date comes
-                // or the contest is stopped or deleted
-                let bot_name = {
-                    let guard = ctx.data.read();
-                    guard
-                        .get::<NameKey>()
-                        .expect("name")
-                        .clone()
-                        .replace('@', "")
-                };
-                let params =
-                    BASE64URL.encode(format!("chan={}&contest={}", chan.id, c.id).as_bytes());
-                let text = format!(
-                    "{title}\n\n{rules}\n\n{bot_link}",
-                    title = escape_markdown(
-                        &format!(
-                            "\u{1f525}{name} contest \u{1f525}\nWho invites more friends wins a {prize}!",
-                            prize = c.prize,
-                            name = c.name
-                        ),
-                        None
-                    ),
-                    rules = format!(
-                        "{} **{prize}**\n{disclaimer}",
-                        escape_markdown(
-                            &format!(
-                                "1. Start the contest bot using the link below\n\
-                            2. The bot gives you a link\n\
-                            3. Share the link with your friends!\n\n\
-                            At the end of the contest ({end_date}) the user that referred more friends \
-                            will win a ",
-                                end_date = c.end
-                            ),
-                            None
-                        ),
-                        prize = escape_markdown(&c.prize, None),
-                        disclaimer =
-                            escape_markdown("You can check your rank with the /rank command", None),
-                    ),
-                    bot_link = escape_markdown(
-                        &format!(
-                            "https://t.me/{bot_name}?start={params}"
-                        ),
-                        None
-                    ),
-                );
+    // Stop contest on db
+    let c = match store::stop_contest(&db(ctx), c.id) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            cb.answer(Some("Contest already stopped. Doing nothing."))
+                .await;
+            return;
+        }
+        Err(err) => {
+            error!("[stop contest] {err}");
+            send_text(ctx, sender_id, &err.to_string(), "stop send").await;
+            cb.answer(None).await;
+            return;
+        }
+    };
 
-                let mut reply = SendMessage::new(c.chan, &text);
-                reply.set_parse_mode(&ParseMode::MarkdownV2);
-                let res = ctx.api.send_message(reply).await;
-                if res.is_err() {
-                    let err = res.unwrap_err();
-                    error!("[send message] {}", err);
-                } else {
-                    // Pin message
-                    let res = ctx
-                        .api
-                        .pin_chat_message(PinChatMessage {
-                            chat_id: c.chan,
-                            message_id: res.unwrap().message_id,
-                            disable_notification: false,
-                        })
-                        .await;
-                    if res.is_err() {
-                        let err = res.unwrap_err();
-                        error!("[pin message] {}", err);
-                        let reply = SendMessage::new(sender_id, &err.to_string());
-                        let res = ctx.api.send_message(reply).await;
-                        if res.is_err() {
-                            error!("[pin message2] {}", res.unwrap_err());
+    // Create rank
+    let rank = contests::ranking(ctx, &c);
+    if rank.is_empty() {
+        // No one partecipated in the challenge
+        send_text(
+            ctx,
+            sender_id,
+            "No one partecipated to the challenge. Doing nothing.",
+            "stop send",
+        )
+        .await;
+        cb.answer(None).await;
+        cb.back_to_manage_menu(chan).await;
+        return;
+    }
+
+    // Send the ranking to the channel and pin the message
+    let text = escape_markdown(&ranking_message(&c, &rank), None);
+    send_and_pin(ctx, c.chan, sender_id, &text).await;
+
+    // Put into communication the bot user and the winner
+    let winner = &rank[0].user;
+    let text = if let Some(username) = &winner.username {
+        format!("The winner username is @{username}. Get in touch and send the prize!")
+    } else {
+        "The winner has no username. It means you can communicate only through the bot.\n\n\
+        Write NOW a message that will be delivered to the winner (if you can, just send the prize!).\n\n\
+        NOTE: You can only send up to one message, hence a good idea is to share your username with the winner \
+        in order to make they start a commucation with you in private."
+            .to_string()
+    };
+    send_text(ctx, sender_id, &text, "stop send").await;
+    if winner.username.is_none() {
+        // Outside of FSM: the next message of the owner is delivered to the winner
+        if let Err(err) = store::add_winner_to_contact(&db(ctx), winner.id, sender_id, c.id) {
+            error!("[insert being_contacted_users] {err}");
+        }
+    }
+    cb.answer(None).await;
+}
+
+/// Returns the ID of the channel from which the message has been forwarded, if any.
+fn forwarded_from_channel(message: &Message) -> Option<i64> {
+    message
+        .forward_data
+        .as_ref()
+        .and_then(|forward_data| forward_data.from_chat.as_ref())
+        .and_then(|from_chat| match from_chat {
+            Chat::Channel(c) => Some(c.id),
+            _ => None,
+        })
+}
+
+/// Handles the commands (`/command@bot_name`) sent inside the groups.
+async fn group_command(ctx: &Context, message: &Message, text: &str) {
+    let bot_name = bot_name(ctx);
+    let command = text
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    if command == format!("/start@{bot_name}") {
+        // NOTE: try_register checks that the user is an admin of the group
+        if let Err(err) = start(ctx.clone(), message.clone()).await {
+            error!("[inner start] {err:?}");
+        }
+        return;
+    }
+    let commands = ["help", "register", "contest", "list", "rank"];
+    if commands
+        .iter()
+        .any(|c| command == format!("/{c}@{bot_name}"))
+    {
+        let text = format!(
+            "All the commands, except for /start are disabled in groups. \
+            /start is enabled only for the group admins.\n\nTo use them, start @{bot_name}"
+        );
+        send_text(
+            ctx,
+            message.chat.get_id(),
+            &text,
+            "disabled commands in groups",
+        )
+        .await;
+    }
+}
+
+/// The owner sent a message: it can be the contest creation message, or the
+/// message to deliver to the winner of a contest.
+async fn owner_message(ctx: &Context, sender_id: i64, text: &str) {
+    // Check if some of the user channel's are being managed
+    // in that case it's plausible that the user is sending the message in this format
+    // ```
+    // contest name
+    // end date (YYYY-MM-DD hh:mm TZ)
+    // prize
+    // ```
+    if contests::lines(text).len() == 3 {
+        let chan = store::managed_channel_of(&db(ctx), sender_id).unwrap_or_else(|err| {
+            error!("[managed channel] {err}");
+            None
+        });
+        if let Some(chan) = chan {
+            let text = match contests::from_text(text, chan.id) {
+                Ok(contest) => {
+                    if let Err(err) = store::insert_contest(&db(ctx), &contest) {
+                        error!("[insert contest] {err}");
+                        format!("Error: {err}")
+                    } else {
+                        // The creation is complete: the next messages are not about this
+                        if let Err(err) = store::clear_managed_channels(&db(ctx), sender_id) {
+                            error!("[clear managed channels] {err}");
                         }
+                        format!("Contest {} created succesfully!", contest.name)
                     }
                 }
-            }
+                Err(err) => format!(
+                    "Something wrong happened while creating your new contest.\n\n\
+                    Error: {err}\n\n\
+                    Please send a correct message"
+                ),
+            };
+            send_text(ctx, sender_id, &text, "contest ok send").await;
+            // NOTE: use sender_id because this must go on the private chat
+            // user<->bot and not in the public chat.
+            display_manage_menu(ctx, sender_id, &chan).await;
+            return;
         }
+    }
 
-        remove_loading_icon(&ctx, &callback.id, None).await;
-        display_manage_menu(&ctx, chat_id, &chan).await;
-        delete_message(&ctx, chat_id, parent_message).await;
+    // It can be a message being sent from an owner to a winner
+    let winner = store::winner_to_contact(&db(ctx), sender_id).unwrap_or_else(|err| {
+        error!("[winner to contact] {err}");
+        None
+    });
+    if let Some((id, winner)) = winner {
+        // NOTE: plain text, the owner message is not valid markdown
+        if send_text(ctx, winner.id, text, "winner communication").await {
+            send_text(
+                ctx,
+                sender_id,
+                "Message delivered to the winner!",
+                "winner postcom",
+            )
+            .await;
+            if let Err(err) = store::mark_contacted(&db(ctx), id) {
+                error!("[update being_contacted_users] {err}");
+            }
+        } else {
+            send_text(
+                ctx,
+                sender_id,
+                "Unable to deliver the message to the winner.",
+                "winner postcom",
+            )
+            .await;
+        }
+        display_main_commands(ctx, sender_id).await;
     }
 }
 
@@ -1004,274 +829,167 @@ pub async fn callback(ctx: Context, update: Update) {
 /// # Arguments
 /// * `ctx` - Telexide context
 /// * `update` - The update message received
-///
-/// # Panics
-/// Panics if the connection to the DB fails or if telegram returns an error.
 #[prepare_listener]
 pub async fn message(ctx: Context, update: Update) {
-    info!("message handler begin");
-    let message = match update.content {
-        UpdateContent::Message(ref m) => m,
-        _ => return,
+    let UpdateContent::Message(ref message) = update.content else {
+        return;
     };
-    let sender_id = message.from.clone().unwrap().id;
+    let Some(sender_id) = message.from.as_ref().map(|user| user.id) else {
+        return;
+    };
+    let is_private = matches!(message.chat, Chat::Private(_));
 
-    // If the user if forwarding a message from a channel, we are in the registration flow.
+    // If the user is forwarding a message from a channel (in the private chat with the bot),
+    // we are in the registration flow.
     // NOTE: we can extract info from the source chat, only in case of channels.
     // For (super)groups we need to have the bot inside the (super)group and receive
     // a message.
-    let chat_id: Option<i64> = {
-        message.forward_data.as_ref().and_then(|forward_data| {
-            forward_data
-                .from_chat
-                .as_ref()
-                .and_then(|from_chat| match from_chat {
-                    Chat::Channel(c) => Some(c.id),
-                    _ => None,
-                })
-        })
-    };
-
-    let registration_flow = chat_id.is_some();
-    if registration_flow {
-        let chat_id = chat_id.unwrap();
-        let registered_by = message.from.clone().unwrap().id;
-        channels::try_register(&ctx, chat_id, registered_by).await;
-        display_main_commands(&ctx, sender_id).await;
-    } else {
-        // If we are not in the channel registration flow, we just received a message
-        // and we should check if the message is among the accepted ones.
-        //
-        // It can be a group registration flow, or a channel begin managed, or other.
-        let text = message.get_text();
-        if text.is_none() {
-            return;
-        }
-        let text = text.unwrap();
-        // We also receive commands in this handler, we need to skip them or correctly forward them
-        // in case of commands that are used inside groups, e.g.
-        // /start@bot_name
-        if text.starts_with('/') {
-            let owners = users::owners(&ctx)
-                .iter()
-                .map(|u| u.id)
-                .collect::<Vec<i64>>();
-            let is_owner = owners.iter().any(|&id| id == sender_id);
-            let bot_name = {
-                let guard = ctx.data.read();
-                guard
-                    .get::<NameKey>()
-                    .expect("name")
-                    .clone()
-                    .replace('@', "")
-            };
-            if text.starts_with(&format!("/start@{bot_name}")) && is_owner {
-                let res = start(ctx, message.clone()).await;
-                if res.is_err() {
-                    error!("[inner start] {:?}", res.unwrap_err());
-                }
-            } else {
-                let commands = vec!["help", "register", "contest", "list", "rank"];
-                for command in commands {
-                    if text.starts_with(&format!("/{command}@{bot_name}")) {
-                        let chat_id = message.chat.get_id();
-                        let text =  format!("All the commands, except for /start are disabled in groups. /start is enabled only for the group owner.\n\nTo use them, start @{bot_name}");
-                        let res = ctx.api.send_message(SendMessage::new(chat_id, &text)).await;
-
-                        if res.is_err() {
-                            let err = res.err().unwrap();
-                            error!("[disabled commands in groups] {}", err);
-                        }
-                        break;
-                    }
-                }
-            }
-            return;
-        }
-
-        // From here below, we are interested only in messages sent from owners
-        let owners = users::owners(&ctx)
-            .iter()
-            .map(|u| u.id)
-            .collect::<Vec<i64>>();
-        let is_owner = owners.iter().any(|&id| id == sender_id);
-        if !is_owner {
-            return;
-        }
-
-        // Check if some of the user channel's are being managed
-        // in that case it's plausible that the user is sending the message in this format
-        // ```
-        // contest name
-        // end date (YYYY-MM-DD hh:mm TZ)
-        // prize
-        // ```
-        if text.split('\n').skip_while(|r| r.is_empty()).count() == 3 {
-            let channels = channels::get_all(&ctx, sender_id); // channels registered by the user
-            let chan = {
-                let guard = ctx.data.read();
-                let map = guard.get::<DBKey>().expect("db");
-                let conn = map.get().unwrap();
-                // In the begin_managed_channels we have all the channels ever managed, we can order
-                // them by ID and keep only tha latest one, since there can be only one managed channel
-                // at a time, by the same user.
-                let mut stmt = conn
-                    .prepare(&format!(
-                        "SELECT channels.id, channels.link, channels.name, channels.registered_by FROM \
-                        channels INNER JOIN being_managed_channels ON channels.id = being_managed_channels.chan \
-                        WHERE being_managed_channels.chan IN ({}) ORDER BY being_managed_channels.id DESC LIMIT 1",
-                        channels
-                            .iter()
-                            .map(|c| c.id.to_string())
-                            .collect::<Vec<String>>()
-                            .join(",")
-                    ))
-                    .unwrap();
-                let chan = stmt
-                    .query_map(params![], |row| {
-                        Ok(Channel {
-                            id: row.get(0)?,
-                            link: row.get(1)?,
-                            name: row.get(2)?,
-                            registered_by: row.get(3)?,
-                        })
-                    })
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .next();
-                chan
-            };
-            if chan.is_some() {
-                let chan = chan.unwrap();
-                let contest = contests::from_text(&text, chan.id);
-
-                if let Ok(contest) = contest {
-                    let res = {
-                        let guard = ctx.data.read();
-                        let map = guard.get::<DBKey>().expect("db");
-                        let conn = map.get().unwrap();
-                        conn.execute(
-                            "INSERT INTO contests(name, end, prize, chan) VALUES(?, ?, ?, ?)",
-                            params![contest.name, contest.end, contest.prize, contest.chan],
-                        )
-                    };
-
-                    let text = if res.is_err() {
-                        let err = res.err().unwrap();
-                        error!("[insert contest] {}", err);
-                        format!("Error: {err}")
-                    } else {
-                        format!("Contest {} created succesfully!", contest.name)
-                    };
-                    let res = ctx
-                        .api
-                        .send_message(SendMessage::new(sender_id, &text))
-                        .await;
-
-                    if res.is_err() {
-                        let err = res.err().unwrap();
-                        error!("[contest ok send] {}", err);
-                    }
-                } else {
-                    let err = contest.unwrap_err();
-                    let res = ctx
-                        .api
-                        .send_message(SendMessage::new(
-                            sender_id,
-                            &format!(
-                                "Something wrong happened while creating your new contest.\n\n\
-                            Error: {err}\n\n\
-                            Please restart the contest creating process and send a correct message"
-                            ),
-                        ))
-                        .await;
-
-                    if res.is_err() {
-                        let err = res.err().unwrap();
-                        error!("[contest ok send] {}", err);
-                    }
-                }
-                // No need to delete the currently beign managed channel. We alwasy look for the last
-                // "being managed" inserted by this user
-                // NOTE: use sender_id instead of chat_id because this must go on the private chat
-                // user<->bot and not in the public chat.
-                display_manage_menu(&ctx, sender_id, &chan).await;
-
-                // else, if no channel is being edited, but we received a 3 lines message
-                // it's just a message, do nothing (?)
-            }
-        } else {
-            // text splitted in a number of rows != 3 -> it can be a message
-            // being sent from an owner to a winner
-            let winner = {
-                let guard = ctx.data.read();
-                let map = guard.get::<DBKey>().expect("db");
-                let conn = map.get().unwrap();
-                // In the being_contacted_users we have all the winner to be ever contacted
-                // we can join the contest and the owner and filter with the current user_id
-                // limiting only by the last one that matches all these conditions, to be almost
-                // sure to link the owner with the winner (correct pair)
-                let mut stmt = conn
-                        .prepare(
-                            "SELECT users.id, users.first_name, users.last_name, users.username FROM users \
-                            INNER JOIN being_contacted_users ON users.id = being_contacted_users.user \
-                            WHERE being_contacted_users.owner = ? AND being_contacted_users.contacted IS FALSE \
-                            ORDER BY being_contacted_users.id DESC LIMIT 1"
-                        )
-                        .unwrap();
-                let user = stmt
-                    .query_map(params![sender_id], |row| {
-                        Ok(User {
-                            id: row.get(0)?,
-                            first_name: row.get(1)?,
-                            last_name: row.get(2)?,
-                            username: row.get(3)?,
-                        })
-                    })
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .next();
-                user
-            };
-            if winner.is_some() {
-                let winner = winner.unwrap();
-                let mut reply = SendMessage::new(winner.id, &text);
-                reply.set_parse_mode(&ParseMode::MarkdownV2);
-                let res = ctx.api.send_message(reply).await;
-                if res.is_err() {
-                    let err = res.err().unwrap();
-                    error!("[winner communication] {}", err);
-                } else {
-                    let reply = SendMessage::new(sender_id, "Message delivered to the winner!");
-                    let res = ctx.api.send_message(reply).await;
-                    if res.is_err() {
-                        let err = res.err().unwrap();
-                        error!("[winner postcom] {}", err);
-                    }
-                    // Set the winner user as contacted
-                    let res = {
-                        let guard = ctx.data.read();
-                        let map = guard.get::<DBKey>().expect("db");
-                        let conn = map.get().unwrap();
-                        // add user to contact, the owner (me), the contest
-                        // in order to add more constraint to verify outside of this FMS
-                        // to validate and put the correct owner in contact with the correct winner
-                        conn.execute(
-                            "UPDATE being_contacted_users SET contacted = TRUE WHERE owner = ? AND user = ?",
-                            params![sender_id, winner.id],
-                        )
-                    };
-
-                    if res.is_err() {
-                        let err = res.err().unwrap();
-                        error!("[insert being_contacted_users] {}", err);
-                    }
-                }
-
+    if is_private {
+        if let Some(chat_id) = forwarded_from_channel(message) {
+            info!("message handler: channel registration");
+            if channels::try_register(&ctx, chat_id, sender_id).await {
                 display_main_commands(&ctx, sender_id).await;
             }
+            return;
         }
     }
 
-    info!("message handler end");
+    // If we are not in the channel registration flow, we just received a message
+    // and we should check if the message is among the accepted ones.
+    let Some(text) = message.get_text() else {
+        return;
+    };
+    // We also receive commands in this handler, we need to skip them or correctly forward them
+    // in case of commands that are used inside groups, e.g.
+    // /start@bot_name
+    if text.starts_with('/') {
+        if !is_private {
+            group_command(&ctx, message, &text).await;
+        }
+        return;
+    }
+
+    // From here below, we are interested only in messages sent from owners, in private
+    if is_private && users::is_owner(&ctx, sender_id) {
+        owner_message(&ctx, sender_id, &text).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::types::{Rank, User};
+
+    #[test]
+    fn parse_callbacks() {
+        use CallbackAction::*;
+        assert_eq!(
+            CallbackAction::parse("\u{2705} 1 2 -100 4"),
+            Some(Accept {
+                source: 1,
+                chan: -100,
+                contest: 4
+            })
+        );
+        assert_eq!(CallbackAction::parse("\u{274c}"), Some(Refuse));
+        assert_eq!(CallbackAction::parse("manage -100"), Some(Manage(-100)));
+        assert_eq!(CallbackAction::parse("main -100"), Some(Main(-100)));
+        assert_eq!(CallbackAction::parse("create -100"), Some(Create(-100)));
+        assert_eq!(CallbackAction::parse("delete -100"), Some(Delete(-100)));
+        assert_eq!(CallbackAction::parse("start -100"), Some(Start(-100)));
+        assert_eq!(CallbackAction::parse("stop -100"), Some(Stop(-100)));
+        assert_eq!(CallbackAction::parse("list -100"), Some(List(-100)));
+        assert_eq!(
+            CallbackAction::parse("delete_contest -100 3"),
+            Some(DeleteContest {
+                chan: -100,
+                contest: 3
+            })
+        );
+        assert_eq!(
+            CallbackAction::parse("start_contest -100 3"),
+            Some(StartContest {
+                chan: -100,
+                contest: 3
+            })
+        );
+        assert_eq!(
+            CallbackAction::parse("stop_contest -100 3"),
+            Some(StopContest {
+                chan: -100,
+                contest: 3
+            })
+        );
+    }
+
+    #[test]
+    fn parse_invalid_callbacks() {
+        for data in [
+            "",
+            "manage",
+            "manage abc",
+            "manage 1 2",
+            "managed 1",
+            "start_contest 1",
+            "\u{2705} 1 2 3",
+            "\u{274c} 1",
+            "unknown 1",
+        ] {
+            assert_eq!(CallbackAction::parse(data), None, "{data}");
+        }
+    }
+
+    #[test]
+    fn ownership() {
+        assert!(CallbackAction::Manage(1).requires_ownership());
+        assert!(CallbackAction::StopContest {
+            chan: 1,
+            contest: 2
+        }
+        .requires_ownership());
+        assert!(!CallbackAction::Accept {
+            source: 1,
+            chan: 2,
+            contest: 3
+        }
+        .requires_ownership());
+        assert!(!CallbackAction::Refuse.requires_ownership());
+        assert_eq!(CallbackAction::Refuse.chan(), None);
+        assert_eq!(CallbackAction::List(5).chan(), Some(5));
+    }
+
+    #[test]
+    fn final_ranking_message() {
+        let c = Contest {
+            id: 1,
+            name: "c".to_string(),
+            prize: "p".to_string(),
+            end: Utc::now(),
+            started_at: None,
+            stopped: true,
+            chan: 1,
+        };
+        let user = |id: i64, username: Option<&str>| User {
+            id,
+            first_name: format!("u{id}"),
+            last_name: None,
+            username: username.map(ToString::to_string),
+        };
+        let rank = vec![
+            Rank {
+                rank: 1,
+                invites: 3,
+                user: user(1, Some("one")),
+            },
+            Rank {
+                rank: 2,
+                invites: 1,
+                user: user(2, None),
+            },
+        ];
+        let m = ranking_message(&c, &rank);
+        assert!(m.contains("\u{1f947}#1! u1 (@one) - 3\n"));
+        assert!(m.contains("\u{1f3c6} #2 u2 - 1\n"));
+        assert!(m.contains("The prize (p)"));
+    }
 }

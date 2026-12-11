@@ -16,4 +16,5 @@
 //! with the utility function for creating the connection pool and the
 //! struct <-> tables mapping (in the `types` module).
 pub mod db;
+pub mod store;
 pub mod types;

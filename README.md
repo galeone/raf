@@ -61,19 +61,24 @@ The `raf.db` (to backup or inspect) is in `$HOME/.raf/`.
 
 ### Broadcast Feature
 
-The bot supports a broadcast feature that allows the bot owner to send messages to all users and channels. To use this feature:
+The bot supports a broadcast feature that allows the bot owner to send a message to all the users and channels, or only to the channel owners. To use this feature:
 
-1. Create a `broadcast.md` file in the bot's run directory (`$HOME/.raf/`) with the message you want to broadcast. The message supports Markdown formatting.
+1. Create a `broadcast.md` file in the bot's run directory (`$HOME/.raf/`) with the message you want to broadcast. The message must be formatted using the Markdown V2 syntax, since it's sent with `ParseMode::MarkdownV2`.
 
 2. If the bot is currently running, stop it. It requires a separate instance. Now start the bot with the `--broadcast` flag:
 ```bash
 raf --broadcast
 ```
 
-3. Once the bot is running, use the `/broadcast` command to send the message from `broadcast.md` to all users and channels.
-4. You can restart the bot to make it work as usual.
+3. The bot prints in the logs a secret code: only who knows the code can broadcast. Send to the bot:
+   - `/broadcast <code>`: preview. The message is sent only to you, together with the number of recipients of every audience.
+   - `/broadcast <code> owners`: sends the message to the users that registered at least a channel/group.
+   - `/broadcast <code> creators`: sends the message to the users that created at least a contest.
+   - `/broadcast <code> all`: sends the message to every user and channel.
 
-The `broadcast.md` file should be formatted using Markdown V2 syntax, as the bot will send the message with `ParseMode::MarkdownV2`.
+   The message can be broadcasted only once per run. At the end, the bot sends you how many messages have been delivered.
+
+4. You can restart the bot to make it work as usual.
 
 ## Contributing
 

@@ -12,13 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::str::FromStr;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use chrono::DateTime;
 use chrono::Utc;
 use r2d2_sqlite::SqliteConnectionManager;
 use typemap::Key;
 
 /// A User is a human using the bot
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     /// User unique ID, Telegram generated
     pub id: i64,
@@ -32,7 +36,7 @@ pub struct User {
 
 /// The Channel structure is used for identifying both
 /// channels and (super)groups, since they have the very same attributes.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Channel {
     /// Channel unique ID, Telegram generated.
     pub id: i64,
@@ -69,7 +73,7 @@ pub struct Invite {
 }
 
 /// A referral based strategy contest
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Contest {
     /// Contest unique ID, locally generated
     pub id: i64,
@@ -93,6 +97,8 @@ pub struct Contest {
 pub struct RankContest {
     /// A user rank (position)
     pub rank: i64,
+    /// Number of invitations sent by the user in the contest
+    pub invites: i64,
     /// The contest associated
     pub c: Contest,
 }
@@ -120,4 +126,58 @@ impl Key for DBKey {
 pub struct NameKey;
 impl Key for NameKey {
     type Value = String;
+}
+
+/// The recipients of a broadcast message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    /// Every user and channel known by the bot
+    All,
+    /// The users that registered at least a channel/group
+    Owners,
+    /// The users that created at least a contest
+    ContestCreators,
+}
+
+impl Audience {
+    /// Every possible audience
+    pub const ALL: [Audience; 3] = [Audience::All, Audience::Owners, Audience::ContestCreators];
+
+    /// The name of the audience, as used in the `/broadcast` command.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Audience::All => "all",
+            Audience::Owners => "owners",
+            Audience::ContestCreators => "creators",
+        }
+    }
+}
+
+impl FromStr for Audience {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Audience::ALL
+            .into_iter()
+            .find(|audience| audience.name() == s)
+            .ok_or_else(|| format!("unknown audience: {s}"))
+    }
+}
+
+/// The configuration of the broadcast mode.
+#[derive(Debug)]
+pub struct BroadcastConfig {
+    /// The secret code (printed in the logs at startup) that must be part of the
+    /// `/broadcast` command: in this way only who started the bot can broadcast.
+    pub code: String,
+    /// True once the message has been broadcasted: it can be sent only once per run.
+    pub sent: AtomicBool,
+}
+
+/// Unique type for a `typemap::Key` used to fetch from the Telexide context
+/// the `BroadcastConfig`.
+pub struct BroadcastKey;
+impl Key for BroadcastKey {
+    type Value = Arc<BroadcastConfig>;
 }
