@@ -764,18 +764,26 @@ async fn owner_message(ctx: &Context, sender_id: i64, text: &str) {
         });
         if let Some(chan) = chan {
             let text = match contests::from_text(text, chan.id) {
-                Ok(contest) => {
-                    if let Err(err) = store::insert_contest(&db(ctx), &contest) {
-                        error!("[insert contest] {err}");
-                        format!("Error: {err}")
-                    } else {
+                Ok(contest) => match store::insert_contest(&db(ctx), &contest) {
+                    Ok(Some(_)) => {
                         // The creation is complete: the next messages are not about this
                         if let Err(err) = store::clear_managed_channels(&db(ctx), sender_id) {
                             error!("[clear managed channels] {err}");
                         }
                         format!("Contest {} created succesfully!", contest.name)
                     }
-                }
+                    Ok(None) => format!(
+                        "A contest named \"{}\" already exists in {}.\n\n\
+                        Please send the message again with a different name.",
+                        contest.name, chan.name
+                    ),
+                    Err(err) => {
+                        error!("[insert contest] {err}");
+                        "Something wrong happened while creating your new contest. \
+                        Please try again later."
+                            .to_string()
+                    }
+                },
                 Err(err) => format!(
                     "Something wrong happened while creating your new contest.\n\n\
                     Error: {err}\n\n\

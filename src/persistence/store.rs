@@ -193,16 +193,18 @@ pub fn contests_of(conn: &Connection, chan: i64) -> Result<Vec<Contest>> {
     contests.collect()
 }
 
-/// Inserts a new contest and returns its ID.
+/// Inserts a new contest and returns its ID, or `None` if the channel
+/// already has a contest with the same name.
 ///
 /// # Errors
-/// Returns the database error, if any (e.g. a contest with the same name already exists).
-pub fn insert_contest(conn: &Connection, contest: &Contest) -> Result<i64> {
-    conn.execute(
-        "INSERT INTO contests(name, end, prize, chan) VALUES(?, ?, ?, ?)",
+/// Returns the database error, if any.
+pub fn insert_contest(conn: &Connection, contest: &Contest) -> Result<Option<i64>> {
+    let inserted = conn.execute(
+        "INSERT INTO contests(name, end, prize, chan) VALUES(?, ?, ?, ?) \
+        ON CONFLICT(name, chan) DO NOTHING",
         params![contest.name, contest.end, contest.prize, contest.chan],
     )?;
-    Ok(conn.last_insert_rowid())
+    Ok((inserted > 0).then(|| conn.last_insert_rowid()))
 }
 
 /// Starts the contest, if not already started. Returns the started contest,
@@ -506,6 +508,7 @@ mod tests {
             },
         )
         .unwrap()
+        .unwrap()
     }
 
     /// Inserts an invitation with an explicit date
@@ -623,7 +626,26 @@ mod tests {
     fn contest_lifecycle() {
         let conn = db();
         let id = new_contest(&conn, "c1");
-        assert!(insert_contest(&conn, &contest(&conn, id).unwrap().unwrap()).is_err());
+        // Same name in the same channel: not inserted, and no error
+        assert_eq!(
+            insert_contest(&conn, &contest(&conn, id).unwrap().unwrap()).unwrap(),
+            None
+        );
+        assert_eq!(contests_of(&conn, CHAN).unwrap().len(), 1);
+        // Same name in another channel: inserted
+        register_channel(
+            &conn,
+            &Channel {
+                id: CHAN - 1,
+                registered_by: OWNER,
+                link: "https://t.me/other".to_string(),
+                name: "other".to_string(),
+            },
+        )
+        .unwrap();
+        let mut other = contest(&conn, id).unwrap().unwrap();
+        other.chan = CHAN - 1;
+        assert!(insert_contest(&conn, &other).unwrap().is_some());
 
         let c = contest(&conn, id).unwrap().unwrap();
         assert_eq!(c.chan, CHAN);
